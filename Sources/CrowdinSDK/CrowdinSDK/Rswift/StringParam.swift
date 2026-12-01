@@ -30,11 +30,13 @@ enum FormatPart: Equatable {
 		}
 	}
 
-	/// - Parameter referencesConsumeArguments: `true` for `.stringsdict` format keys, where `%#@name@`
-	///   takes an argument slot. `false` for already-resolved strings passed to `String(format:)`:
-	///   CoreFoundation prints `%#@name@` as text there and consumes no argument.
-	static func formatParts(formatString: String, referencesConsumeArguments: Bool = true) -> [FormatPart]? {
-		return createFormatParts(formatString, referencesConsumeArguments: referencesConsumeArguments)
+	/// - Parameters:
+	///   - referencesConsumeArguments: `true` for `.stringsdict` format keys (`%#@name@` takes a slot);
+	///     `false` for plain strings, where it is printed literally and takes none.
+	///   - firstSequentialSlot: 1-based slot of the first non-positional specifier; for a plural
+	///     variant, the slot of the selecting reference.
+	static func formatParts(formatString: String, referencesConsumeArguments: Bool = true, firstSequentialSlot: Int = 1) -> [FormatPart]? {
+		return createFormatParts(formatString, referencesConsumeArguments: referencesConsumeArguments, firstSequentialSlot: firstSequentialSlot)
 	}
 }
 
@@ -131,20 +133,27 @@ private let maxFieldWidth = 256
 /// Tracks argument slots consumed by a format string.
 private struct FormatSlots {
 	private var slots = [Int: FormatPart]()
-	private var nextSequential = 1
+	private var nextSequential: Int
 	private var usesPositional = false
 	private var usesSequential = false
 
+	init(firstSequentialSlot: Int = 1) {
+		nextSequential = firstSequentialSlot
+	}
+
 	/// Registers a slot at `position` (or next sequential index).
-	/// Rejects mixed positional/sequential, out-of-range indices, or conflicting types.
-	/// With `consumesSlot == false` only the validity checks run: nothing is registered and the sequential index does not advance.
+	/// Rejects mixed positional/sequential specifiers, out-of-range indices, or conflicting types.
+	/// `%#@name@` mixes freely with either style (unpositioned ones take the next sequential slot).
+	/// With `consumesSlot == false` only the checks run: nothing is registered or advanced.
 	mutating func add(_ part: FormatPart, at position: Int?, consumesSlot: Bool = true) -> Bool {
+		var isReference = false
+		if case .reference = part { isReference = true }
 		let index: Int
 		if let position = position {
-			usesPositional = true
+			if !isReference { usesPositional = true }
 			index = position
 		} else {
-			usesSequential = true
+			if !isReference { usesSequential = true }
 			index = nextSequential
 			if consumesSlot { nextSequential += 1 }
 		}
@@ -179,11 +188,10 @@ private func isReferenceNameScalar(_ scalar: Unicode.Scalar) -> Bool {
 // - malformed modifiers (e.g. `%5%`, trailing `$`, mixed positional/sequential, type conflicts)
 // - positions > `maxPositionalIndex` or widths/precisions > `maxFieldWidth`
 // Unknown conversions (e.g. `%y`) are printed literally by CoreFoundation and skipped.
-// With `referencesConsumeArguments == false`, `%#@name@` is also printed literally and takes no slot
-// (so `%#@a@ %@` reads argument 1 with `%@`, not argument 2).
-private func createFormatParts(_ formatString: String, referencesConsumeArguments: Bool) -> [FormatPart]? {
+// With `referencesConsumeArguments == false`, `%#@name@` is literal text and takes no slot.
+private func createFormatParts(_ formatString: String, referencesConsumeArguments: Bool, firstSequentialSlot: Int) -> [FormatPart]? {
 	let s = Array(formatString.unicodeScalars)
-	var slots = FormatSlots()
+	var slots = FormatSlots(firstSequentialSlot: firstSequentialSlot)
 	var i = 0
 
 	func isDigit(_ index: Int) -> Bool {

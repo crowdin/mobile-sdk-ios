@@ -61,17 +61,23 @@ extension String {
     /// Formats `value` with `arguments`, falling back to the bundled string for `fallbackKey`
     /// if `value` fails CWE-134 validation (extra specifiers or mismatched argument types).
     static func cw_safeFormat(_ value: String, arguments: [CVarArg], fallbackKey: String) -> String {
-        let safeValue = value.isSafeFormatString(arguments: arguments) ? value : Bundle.bundledLocalizedString(forKey: fallbackKey)
+        let isSafe = value.isSafeFormatString(arguments: arguments)
+            && value.arePluralVariantsSafe(forKey: fallbackKey, arguments: arguments)
+        let safeValue = isSafe ? value : Bundle.bundledLocalizedString(forKey: fallbackKey)
         return String(format: safeValue, locale: String.crowdinLocale, arguments: arguments)
     }
 
-    /// `true` if Foundation will resolve `%#@name@` in `self` when formatting it.
-    ///
-    /// Only strings returned by a `.stringsdict` lookup (`__NSLocalizedString`) carry the plural rules;
-    /// the reference then takes an argument slot. In any other string `String(format:)` prints `%#@name@`
-    /// literally and consumes no argument. Mirrors Foundation: it checks the same bridged `NSString` object.
+    /// `true` for a `.stringsdict` lookup result (`__NSLocalizedString`): `String(format:)` resolves `%#@name@`
+    /// there and takes an argument. In any other string it is printed literally and takes none.
     var resolvesPluralReferences: Bool {
         return NSStringFromClass(type(of: self as NSString)).contains("LocalizedString")
+    }
+
+    /// Checks all variants of the OTA plural entry for `key` against `arguments`: `self` is only the format key,
+    /// but Foundation formats the variants with the same arguments. Plain strings and bundled plurals are trusted.
+    func arePluralVariantsSafe(forKey key: String, arguments: [CVarArg]) -> Bool {
+        guard resolvesPluralReferences, let entry = Localization.current?.provider.pluralEntry(for: key) else { return true }
+        return PluralsFormatValidator.areVariantsSafe(entry: entry, arguments: arguments)
     }
 
     /// Returns `true` if all specifiers in `self` are covered by `arguments` and match their expected types.
@@ -79,13 +85,19 @@ extension String {
         return isSafeFormatString(arguments: arguments, referencesConsumeArguments: resolvesPluralReferences)
     }
 
-    /// - Parameter referencesConsumeArguments: whether `%#@name@` takes an argument slot (plural string)
-    ///   or is printed as plain text (any other string).
+    /// - Parameter referencesConsumeArguments: whether `%#@name@` takes a slot (plural string) or is plain text.
     func isSafeFormatString(arguments: [CVarArg], referencesConsumeArguments: Bool) -> Bool {
         // `nil` indicates a malformed or oversized specifier.
         guard let parts = FormatPart.formatParts(formatString: self, referencesConsumeArguments: referencesConsumeArguments) else { return false }
-        guard parts.count <= arguments.count else { return false }
-        for (index, part) in parts.enumerated() {
+        return parts.areCompatible(with: arguments)
+    }
+}
+
+extension Array where Element == FormatPart {
+    /// `true` if every slot has an argument of a compatible type (no read past `arguments`).
+    func areCompatible(with arguments: [CVarArg]) -> Bool {
+        guard count <= arguments.count else { return false }
+        for (index, part) in enumerated() {
             switch part {
             case .spec(let specifier):
                 guard specifier.isCompatible(with: arguments[index]) else { return false }

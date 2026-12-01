@@ -26,6 +26,12 @@ protocol LocalizationProviderProtocol {
     func key(for string: String) -> String?
     func values(for string: String, with format: String) -> [Any]?
     func set(string: String, for key: String)
+    /// Plural entry for `key` as written to the plurals bundle; `nil` if missing or dropped as unsafe.
+    func pluralEntry(for key: String) -> [AnyHashable: Any]?
+}
+
+extension LocalizationProviderProtocol {
+    func pluralEntry(for key: String) -> [AnyHashable: Any]? { return nil }
 }
 
 class LocalizationProvider: NSObject, LocalizationProviderProtocol {
@@ -195,6 +201,11 @@ class LocalizationProvider: NSObject, LocalizationProviderProtocol {
         return string
     }
 
+    func pluralEntry(for key: String) -> [AnyHashable: Any]? {
+        guard let entry = plurals[key] as? [AnyHashable: Any], PluralsFormatValidator.isSafe(entry: entry) else { return nil }
+        return entry
+    }
+
     func key(for string: String) -> String? {
         var key = stringsDataSource.findKey(for: string)
         guard key == nil else { return key }
@@ -235,15 +246,59 @@ enum PluralsFormatValidator {
         guard let dictionary = entry as? [AnyHashable: Any],
               let format = dictionary[formatKey] as? String,
               let formatParts = FormatPart.formatParts(formatString: format) else { return false }
-        // Variants may read at most as many arguments as `NSStringLocalizedFormatKey` declares.
         return dictionary.allSatisfy { key, value in
             if let key = key as? String, key == formatKey { return true }
             guard let variable = value as? [AnyHashable: Any] else { return true }
-            return isSafe(variable: variable, formatParts: formatParts)
+            return referenceSlots(of: key as? String, in: formatParts).allSatisfy {
+                isSafe(variable: variable, slot: $0, formatParts: formatParts)
+            }
         }
     }
 
-    private static func isSafe(variable: [AnyHashable: Any], formatParts: [FormatPart]) -> Bool {
+    /// Runtime check: every variant fits `arguments` (count and types). `isSafe(entry:)` can't know them.
+    static func areVariantsSafe(entry: Any, arguments: [CVarArg]) -> Bool {
+        guard let dictionary = entry as? [AnyHashable: Any],
+              let format = dictionary[formatKey] as? String,
+              let formatParts = FormatPart.formatParts(formatString: format) else { return false }
+        return dictionary.allSatisfy { key, value in
+            if let key = key as? String, key == formatKey { return true }
+            guard let variable = value as? [AnyHashable: Any] else { return true }
+            let variants = self.variants(of: variable)
+            return referenceSlots(of: key as? String, in: formatParts).allSatisfy { slot in
+                variants.allSatisfy { variant in
+                    guard let parts = variantParts(variant, slot: slot) else { return false }
+                    return parts.areCompatible(with: arguments)
+                }
+            }
+        }
+    }
+
+    /// 1-based slots of every `%#@name@` in the key (a variable referenced twice is formatted twice); `[1]` if unreferenced.
+    /// Foundation binds a variant's non-positional specifiers starting at the reference's slot.
+    private static func referenceSlots(of name: String?, in formatParts: [FormatPart]) -> [Int] {
+        guard let name = name else { return [1] }
+        let slots = formatParts.enumerated().filter { $0.element == .reference(name) }.map { $0.offset + 1 }
+        return slots.isEmpty ? [1] : slots
+    }
+
+    /// Slots read by a variant; `nil` if malformed or it nests a `%#@name@` (not modelled, so rejected).
+    private static func variantParts(_ variant: String, slot: Int) -> [FormatPart]? {
+        guard let parts = FormatPart.formatParts(formatString: variant, firstSequentialSlot: slot) else { return nil }
+        for part in parts { if case .reference = part { return nil } }
+        return parts
+    }
+
+    /// All variant strings of a variable, including nested rules (e.g. device-specific).
+    private static func variants(of variable: [AnyHashable: Any]) -> [String] {
+        return variable.flatMap { key, value -> [String] in
+            if let key = key as? String, key == specTypeKey || key == valueTypeKey { return [] }
+            if let nested = value as? [AnyHashable: Any] { return variants(of: nested) }
+            if let variant = value as? String { return [variant] }
+            return []
+        }
+    }
+
+    private static func isSafe(variable: [AnyHashable: Any], slot: Int, formatParts: [FormatPart]) -> Bool {
         return variable.allSatisfy { key, value in
             if let key = key as? String, key == specTypeKey { return true }
             if let key = key as? String, key == valueTypeKey {
@@ -251,34 +306,34 @@ enum PluralsFormatValidator {
                 return regEx.firstMatch(in: valueType, options: [], range: NSRange(location: 0, length: (valueType as NSString).length)) != nil
             }
             if let nested = value as? [AnyHashable: Any] {
-                return isSafe(variable: nested, formatParts: formatParts)
+                return isSafe(variable: nested, slot: slot, formatParts: formatParts)
             }
             guard let variant = value as? String else { return true }
-            return isSafe(variant: variant, formatParts: formatParts)
+            return isSafe(variant: variant, slot: slot, formatParts: formatParts)
         }
     }
 
-    /// Each variant may hold at most one numeric specifier (plus variable references)
-    /// within `formatParts.count`.
-    private static func isSafe(variant: String, formatParts: [FormatPart]) -> Bool {
-        guard let parts = FormatPart.formatParts(formatString: variant), parts.count <= formatParts.count else { return false }
-        let specifiers = parts.compactMap { $0.formatSpecifier }.filter { $0 != .topType }
-        guard specifiers.count <= 1 else { return false }
-        guard specifiers.allSatisfy({ $0 == .int || $0 == .uInt || $0 == .double }) else { return false }
-
-        // For positional variants (e.g. `%1$d`), ensure the target slot in `formatParts` is numeric or a reference.
-        let isPositional = parts.count > 1 || variant.formatStringWithMaskedLiteralPercents.contains("%1$")
-        if isPositional {
-            for (index, part) in parts.enumerated() {
-                guard let specifier = part.formatSpecifier, specifier != .topType else { continue }
-                switch formatParts[index] {
-                case .reference, .spec(.int), .spec(.uInt), .spec(.double):
-                    break
-                default:
-                    return false
-                }
-            }
+    /// A variant may read any slot (arguments are checked at runtime), but slots the key declares keep their kind.
+    private static func isSafe(variant: String, slot: Int, formatParts: [FormatPart]) -> Bool {
+        guard let parts = variantParts(variant, slot: slot) else { return false }
+        for (index, part) in parts.enumerated() where index < formatParts.count {
+            guard case .spec(let specifier) = part, specifier != .topType else { continue }
+            guard isConsistent(specifier, with: formatParts[index]) else { return false }
         }
         return true
+    }
+
+    private static func isNumeric(_ specifier: FormatSpecifier) -> Bool {
+        return specifier == .int || specifier == .uInt || specifier == .double
+    }
+
+    private static func isConsistent(_ specifier: FormatSpecifier, with declared: FormatPart) -> Bool {
+        switch declared {
+        case .reference:
+            return isNumeric(specifier)
+        case .spec(let declaredSpecifier):
+            if declaredSpecifier == .topType { return true }
+            return declaredSpecifier == specifier || (isNumeric(declaredSpecifier) && isNumeric(specifier))
+        }
     }
 }

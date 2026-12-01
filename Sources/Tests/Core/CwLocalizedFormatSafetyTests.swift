@@ -46,6 +46,7 @@ private class MaliciousTranslationProvider: LocalizationProviderProtocol {
     var localization: String
     var localizations: [String] { [] }
     var translations: [String: String] = [:]
+    var pluralEntries: [String: [AnyHashable: Any]] = [:]
 
     required init(localization: String, localStorage: LocalLocalizationStorageProtocol, remoteStorage: RemoteLocalizationStorageProtocol) {
         self.localization = localization
@@ -66,15 +67,19 @@ private class MaliciousTranslationProvider: LocalizationProviderProtocol {
     func key(for string: String) -> String? { nil }
     func values(for string: String, with format: String) -> [Any]? { nil }
     func set(string: String, for key: String) { translations[key] = string }
+    func pluralEntry(for key: String) -> [AnyHashable: Any]? { pluralEntries[key] }
 }
 
 class CwLocalizedFormatSafetyTests: XCTestCase {
     private var provider: MaliciousTranslationProvider?
+    private var pluralBundles: [DictionaryBundle] = []
 
     override func tearDown() {
         Bundle.unswizzle()
         Localization.current = nil
         provider = nil
+        pluralBundles.forEach { $0.remove() }
+        pluralBundles = []
         super.tearDown()
     }
 
@@ -184,5 +189,49 @@ class CwLocalizedFormatSafetyTests: XCTestCase {
         startSDK(translations: [key: "Items: %#@ @"])
 
         XCTAssertEqual(key.cw_localized(with: [3]), key)
+    }
+
+    // MARK: - Plural (.stringsdict) translations
+
+    /// Starts the SDK with a real Foundation plural lookup for `key`.
+    private func startSDK(pluralKey key: String, format: String = "%#@n@", variants: [String: String]) {
+        var variable: [String: Any] = ["NSStringFormatSpecTypeKey": "NSStringPluralRuleType", "NSStringFormatValueTypeKey": "d"]
+        variants.forEach { variable[$0.key] = $0.value }
+        let entry: [AnyHashable: Any] = ["NSStringLocalizedFormatKey": format, "n": variable]
+        let bundle = DictionaryBundle(path: NSTemporaryDirectory() + "plural-\(UUID().uuidString)", fileName: "Localizable.stringsdict", dictionary: [key: entry])
+        pluralBundles.append(bundle)
+        startSDK(translations: [key: bundle.bundle?.localizedString(forKey: key, value: nil, table: nil) ?? ""])
+        provider?.pluralEntries[key] = entry
+    }
+
+    /// Report 4: valid translations whose forms use a second placeholder must still be shown.
+    func testCwLocalizedKeepsPluralTranslationWithSecondPlaceholder() {
+        let key = "__cwe134_plural_second_placeholder_key__"
+        startSDK(pluralKey: key, variants: ["one": "%d файл у %@", "other": "%d файлів у %@"])
+
+        XCTAssertEqual(key.cw_localized(with: [5, "Docs"]), "5 файлів у Docs")
+    }
+
+    func testCwLocalizedFallsBackWhenPluralVariantReadsPastArguments() {
+        let key = "__cwe134_plural_variant_overread_key__"
+        startSDK(pluralKey: key, variants: ["one": "%d файл у %@", "other": "%d файлів у %@"])
+
+        // One argument; the form's `%@` would read past it.
+        XCTAssertEqual(key.cw_localized(with: [5]), key)
+    }
+
+    func testCwLocalizedFallsBackWhenPluralVariantHasExcessSpecifiers() {
+        let key = "__cwe134_plural_variant_excess_key__"
+        startSDK(pluralKey: key, variants: ["one": "%d item", "other": "%d items %x %x %x %x"])
+
+        XCTAssertEqual(key.cw_localized(with: [5]), key)
+        XCTAssertEqual(key.cw_localized(with: [5, "Docs"]), key)
+    }
+
+    func testCwLocalizedFallsBackWhenPluralVariantMismatchesArgumentType() {
+        let key = "__cwe134_plural_variant_type_key__"
+        startSDK(pluralKey: key, variants: ["one": "%d файл у %@", "other": "%d файлів у %@"])
+
+        XCTAssertEqual(key.cw_localized(with: [5, 6]), key, "`%@` on an Int would crash")
     }
 }

@@ -323,7 +323,7 @@ class StringsTests: XCTestCase {
     }
 
     func testIsSafeFormatStringTreatsReferenceAsPlainTextWithoutSlot() {
-        // `String(format:)` prints `%#@name@` literally and consumes no argument.
+        // Plain strings print `%#@name@` literally, no argument.
         XCTAssert("%#@n@".isSafeFormatString(arguments: [3]))
         XCTAssert("%#@n@".isSafeFormatString(arguments: ["Alice"]))
         XCTAssert("%#@n@ %#@m@".isSafeFormatString(arguments: [3]))
@@ -332,7 +332,7 @@ class StringsTests: XCTestCase {
     }
 
     func testIsSafeFormatStringRejectsObjectSpecifierAfterReferenceReadingScalar() {
-        // The reference takes no slot, so `%@` reads argument 1 (`3`) and would crash.
+        // No slot for the reference: `%@` reads arg 1 (`3`) and would crash.
         let arguments: [CVarArg] = [3, "Groceries"]
         let formats = ["%#@a@ in %@", "%#@a@%@", "%#@a_1@ %@", "%#@a@ %-3@", "%#@a@ %#@ @", "%#@a@ %#@b@ %@"]
         for format in formats {
@@ -414,7 +414,7 @@ class StringsTests: XCTestCase {
     }
 
     func testIsSafeFormatStringTreatsApostropheAsLiteralNotFlag() {
-        // CoreFoundation prints `%'d` as `'d` and consumes no argument, so a following `%@` reads argument 1.
+        // `%'d` prints as `'d` with no argument, so a following `%@` reads arg 1.
         XCTAssertEqual(String(format: "%'d", arguments: [3]), "'d")
         XCTAssert("%'d".isSafeFormatString(arguments: []))
         XCTAssertFalse("%'d %@".isSafeFormatString(arguments: [3, "Groceries"]))
@@ -453,7 +453,7 @@ class StringsTests: XCTestCase {
 
     // MARK: Real `.stringsdict` lookups: `%#@name@` takes an argument slot
 
-    /// Looks `key` up in a real stringsdict bundle, so the result is Foundation's plural-aware string.
+    /// Real stringsdict lookup: returns Foundation's plural-aware string.
     private func pluralString(format: String) -> String {
         let entry = pluralEntry(format: format, variants: ["one": "%d item", "other": "%d items"])
         let path = NSTemporaryDirectory() + "plural-\(UUID().uuidString)"
@@ -472,14 +472,14 @@ class StringsTests: XCTestCase {
     }
 
     func testPluralStringRejectsSpecifierBeyondArguments() {
-        // Reference reads argument 1, so `%@` reads argument 2, which does not exist: Foundation would crash.
+        // Reference reads arg 1, `%@` reads arg 2, which is missing: would crash.
         let plural = pluralString(format: "%#@n@ in %@")
         XCTAssertFalse(plural.isSafeFormatString(arguments: [3]))
         XCTAssertFalse(plural.isSafeFormatString(arguments: ["Groceries"]))
     }
 
     func testPlainStringReferenceTakesNoSlotWhilePluralStringDoes() {
-        // Same text, different Foundation behavior: only the plural-aware string consumes an argument.
+        // Same text; only the plural-aware string consumes an argument.
         XCTAssertFalse("%#@n@ in %@".isSafeFormatString(arguments: [3, "Groceries"]))
         XCTAssert(pluralString(format: "%#@n@ in %@").isSafeFormatString(arguments: [3, "Groceries"]))
     }
@@ -503,13 +503,109 @@ class StringsTests: XCTestCase {
         XCTAssertFalse(PluralsFormatValidator.isSafe(entry: entry))
     }
 
-    func testPluralsValidatorRejectsVariantWithExtraSpecifiers() {
-        let entry = pluralEntry(variants: ["one": "%d item", "other": "%d items %x %x %x %x"])
-        XCTAssertFalse(PluralsFormatValidator.isSafe(entry: entry))
+    // MARK: Variants that read more arguments than the format key declares (report 4)
+
+    func testPluralsValidatorKeepsVariantsWithSecondPlaceholder() {
+        // Apple formats these fine with [5, "Docs"].
+        let uk = ["one": "%d файл у %@", "few": "%d файли у %@", "many": "%d файлів у %@", "other": "%d файлу у %@"]
+        XCTAssert(PluralsFormatValidator.isSafe(entry: pluralEntry(format: "%#@n@", variants: uk)))
+        let positional = ["one": "%1$d файл у %2$@", "other": "%1$d файлів у %2$@"]
+        XCTAssert(PluralsFormatValidator.isSafe(entry: pluralEntry(format: "%#@n@", variants: positional)))
     }
 
-    func testPluralsValidatorRejectsVariantReadingBeyondFormatKeyArguments() {
-        XCTAssertFalse(PluralsFormatValidator.isSafe(entry: pluralEntry(variants: ["other": "%9$d items"])))
+    func testPluralsValidatorKeepsWholeStringPluralVariants() {
+        // xcstrings "Vary by Plural" on the whole string.
+        let variants = ["one": "%lld файл у %@", "other": "%lld файлів у %@"]
+        XCTAssert(PluralsFormatValidator.isSafe(entry: pluralEntry(format: "%lld files in %@", valueType: "lld", variants: variants)))
+    }
+
+    func testPluralsValidatorKeepsReorderedSubstitution() {
+        // Unpositioned reference takes slot 1 despite positional `%2$@`.
+        let entry = pluralEntry(format: "%2$@: %#@n@", valueType: "lld", variants: ["one": "%lld файл", "other": "%lld файлів"])
+        XCTAssert(PluralsFormatValidator.isSafe(entry: entry))
+        XCTAssertEqual(FormatPart.formatParts(formatString: "%2$@: %#@n@"), [.reference("n"), .spec(.object)])
+    }
+
+    func testPluralsValidatorStillRejectsVariantsContradictingTheFormatKey() {
+        // Slot 1 is the plural number: not an object/C string.
+        XCTAssertFalse(PluralsFormatValidator.isSafe(entry: pluralEntry(variants: ["other": "%@ items"])))
+        XCTAssertFalse(PluralsFormatValidator.isSafe(entry: pluralEntry(variants: ["other": "%s items"])))
+        // Slot 2 is `%@` in the key: not a number.
+        XCTAssertFalse(PluralsFormatValidator.isSafe(entry: pluralEntry(format: "%#@n@ in %@", variants: ["other": "%1$d in %2$d"])))
+    }
+
+    func testPluralsValidatorRejectsMalformedVariants() {
+        for variant in ["%*d items", "%n", "%P", "%99999d", "%1$d %d", "%1000$d"] {
+            XCTAssertFalse(PluralsFormatValidator.isSafe(entry: pluralEntry(variants: ["other": variant])), variant)
+        }
+    }
+
+    // MARK: Runtime check of variants against the app's arguments
+
+    private func variantsAreSafe(format: String = "%#@n@", variants: [String], arguments: [CVarArg]) -> Bool {
+        let entry = pluralEntry(format: format, variants: Dictionary(uniqueKeysWithValues: variants.enumerated().map { ("v\($0.offset)", $0.element) }))
+        return PluralsFormatValidator.areVariantsSafe(entry: entry, arguments: arguments)
+    }
+
+    func testRuntimeVariantCheckAcceptsVariantsCoveredByArguments() {
+        XCTAssert(variantsAreSafe(variants: ["%d файл у %@", "%d файлів у %@"], arguments: [5, "Docs"]))
+        XCTAssert(variantsAreSafe(variants: ["%1$d файл у %2$@"], arguments: [5, "Docs"]))
+        XCTAssert(variantsAreSafe(format: "%2$@: %#@n@", variants: ["%lld файлів"], arguments: [5, "Docs"]))
+        XCTAssert(variantsAreSafe(variants: ["%d files"], arguments: [5, "Docs"]), "Unused trailing arguments are not a safety issue")
+    }
+
+    func testRuntimeVariantCheckRejectsVariantsReadingPastArguments() {
+        // Fine with `[5, "Docs"]`, over-reads with one argument.
+        XCTAssertFalse(variantsAreSafe(variants: ["%d файл у %@"], arguments: [5]))
+        XCTAssertFalse(variantsAreSafe(variants: ["%d %d"], arguments: [5]))
+        XCTAssertFalse(variantsAreSafe(variants: ["%9$d items"], arguments: [5, "Docs"]))
+        XCTAssertFalse(variantsAreSafe(variants: ["%d items", "%d items %x %x"], arguments: [5]))
+    }
+
+    func testRuntimeVariantCheckRejectsTypeMismatch() {
+        XCTAssertFalse(variantsAreSafe(variants: ["%d файл у %d"], arguments: [5, "Docs"]), "number format on an object argument leaks its address")
+        XCTAssertFalse(variantsAreSafe(variants: ["%d файл у %@"], arguments: [5, 6]), "`%@` on a scalar crashes")
+        XCTAssertFalse(variantsAreSafe(variants: ["%d items"], arguments: ["Docs"]))
+    }
+
+    func testRuntimeVariantCheckBindsSequentialSpecifiersAtReferenceSlot() {
+        // Reference is slot 2, so the variant's `%d` reads arg 2.
+        XCTAssert(variantsAreSafe(format: "%d %#@n@", variants: ["%d items"], arguments: [1, 5]))
+        XCTAssertFalse(variantsAreSafe(format: "%d %#@n@", variants: ["%d items"], arguments: [5]))
+        XCTAssertFalse(variantsAreSafe(format: "%@ %#@n@", variants: ["%d items"], arguments: [5, "Docs"]))
+    }
+
+    func testPluralVariantsNestingAReferenceAreRejected() {
+        // Fuzz: ` у %#@m@%@` crashed Foundation; nested references are dropped.
+        XCTAssertFalse(PluralsFormatValidator.isSafe(entry: pluralEntry(variants: ["other": " у %#@m@%@"])))
+        XCTAssertFalse(variantsAreSafe(variants: ["%d %#@m@"], arguments: [5, "Docs"]))
+    }
+
+    func testRuntimeVariantCheckCoversEveryReferenceOfAVariable() {
+        // Fuzz: variable formatted at slots 1 and 2, so `%d %ld` at slot 2 reads slot 3.
+        XCTAssertFalse(variantsAreSafe(format: "%#@n@ %#@n@ in ", variants: ["%d %ld"], arguments: [3, 3]))
+        XCTAssert(variantsAreSafe(format: "%#@n@ %#@n@ in ", variants: ["%d"], arguments: [3, 3]))
+    }
+
+    func testRuntimeVariantCheckCoversNestedDeviceVariants() {
+        let entry: [AnyHashable: Any] = [
+            "NSStringLocalizedFormatKey": "%#@n@",
+            "n": ["NSStringFormatSpecTypeKey": "NSStringDeviceSpecificRuleType",
+                  "iphone": ["NSStringFormatSpecTypeKey": "NSStringPluralRuleType", "NSStringFormatValueTypeKey": "d", "other": "%d items %@"],
+                  "other": "%d items"] as [AnyHashable: Any]
+        ]
+        XCTAssertFalse(PluralsFormatValidator.areVariantsSafe(entry: entry, arguments: [5]))
+        XCTAssert(PluralsFormatValidator.areVariantsSafe(entry: entry, arguments: [5, "Docs"]))
+    }
+
+    func testRuntimeVariantCheckMatchesFoundationForReportCase() {
+        // Real Foundation output for report 4.
+        let entry = pluralEntry(variants: ["one": "%d файл у %@", "other": "%d файлів у %@"])
+        let bundle = DictionaryBundle(path: NSTemporaryDirectory() + "plural-\(UUID().uuidString)", fileName: "Localizable.stringsdict", dictionary: ["k": entry])
+        defer { bundle.remove() }
+        let plural = bundle.bundle?.localizedString(forKey: "k", value: nil, table: nil) ?? ""
+        XCTAssertEqual(String(format: plural, locale: Locale(identifier: "en"), arguments: [5, "Docs"] as [CVarArg]), "5 файлів у Docs")
+        XCTAssert(PluralsFormatValidator.areVariantsSafe(entry: entry, arguments: [5, "Docs"]))
     }
 
     func testPluralsValidatorRejectsNonNumericVariantSpecifier() {
@@ -528,7 +624,7 @@ class StringsTests: XCTestCase {
     func testPluralsValidatorSanitizedKeepsOnlySafeEntries() {
         let plurals: [AnyHashable: Any] = [
             "good": pluralEntry(variants: ["other": "%d items"]),
-            "bad": pluralEntry(variants: ["other": "%d items %x %x"])
+            "bad": pluralEntry(variants: ["other": "%@ items"])
         ]
         let sanitized = PluralsFormatValidator.sanitized(plurals)
         XCTAssertEqual(Set(sanitized.keys), ["good"])
