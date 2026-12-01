@@ -68,15 +68,17 @@ extension String {
     /// Returns `true` if all specifiers in `self` are covered by `arguments` and match their expected types.
     func isSafeFormatString(arguments: [CVarArg]) -> Bool {
         // `nil` indicates a malformed or oversized specifier.
-        guard let parts = FormatPart.formatParts(formatString: self) else { return false }
+        // `self` is already resolved (plural variants are expanded by `NSLocalizedString`), so a leftover
+        // `%#@name@` is printed as plain text by `String(format:)` and consumes no argument.
+        guard let parts = FormatPart.formatParts(formatString: self, referencesConsumeArguments: false) else { return false }
         guard parts.count <= arguments.count else { return false }
         for (index, part) in parts.enumerated() {
             switch part {
             case .spec(let specifier):
                 guard specifier.isCompatible(with: arguments[index]) else { return false }
             case .reference:
-                // Stringsdict plural references format numeric values; reject non-scalars.
-                guard FormatSpecifier.isDefinitelyScalar(arguments[index]) else { return false }
+                // Unreachable: references take no slot when `referencesConsumeArguments` is false.
+                return false
             }
         }
         return true

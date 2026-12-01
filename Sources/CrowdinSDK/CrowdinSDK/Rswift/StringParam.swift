@@ -30,8 +30,11 @@ enum FormatPart: Equatable {
 		}
 	}
 
-	static func formatParts(formatString: String) -> [FormatPart]? {
-		return createFormatParts(formatString)
+	/// - Parameter referencesConsumeArguments: `true` for `.stringsdict` format keys, where `%#@name@`
+	///   takes an argument slot. `false` for already-resolved strings passed to `String(format:)`:
+	///   CoreFoundation prints `%#@name@` as text there and consumes no argument.
+	static func formatParts(formatString: String, referencesConsumeArguments: Bool = true) -> [FormatPart]? {
+		return createFormatParts(formatString, referencesConsumeArguments: referencesConsumeArguments)
 	}
 }
 
@@ -134,7 +137,8 @@ private struct FormatSlots {
 
 	/// Registers a slot at `position` (or next sequential index).
 	/// Rejects mixed positional/sequential, out-of-range indices, or conflicting types.
-	mutating func add(_ part: FormatPart, at position: Int?) -> Bool {
+	/// With `consumesSlot == false` only the validity checks run: nothing is registered and the sequential index does not advance.
+	mutating func add(_ part: FormatPart, at position: Int?, consumesSlot: Bool = true) -> Bool {
 		let index: Int
 		if let position = position {
 			usesPositional = true
@@ -142,9 +146,10 @@ private struct FormatSlots {
 		} else {
 			usesSequential = true
 			index = nextSequential
-			nextSequential += 1
+			if consumesSlot { nextSequential += 1 }
 		}
 		guard !(usesPositional && usesSequential), index >= 1, index <= maxPositionalIndex else { return false }
+		guard consumesSlot else { return true }
 		if let existing = slots[index], existing != part { return false }
 		slots[index] = part
 		return true
@@ -174,7 +179,9 @@ private func isReferenceNameScalar(_ scalar: Unicode.Scalar) -> Bool {
 // - malformed modifiers (e.g. `%5%`, trailing `$`, mixed positional/sequential, type conflicts)
 // - positions > `maxPositionalIndex` or widths/precisions > `maxFieldWidth`
 // Unknown conversions (e.g. `%y`) are printed literally by CoreFoundation and skipped.
-private func createFormatParts(_ formatString: String) -> [FormatPart]? {
+// With `referencesConsumeArguments == false`, `%#@name@` is also printed literally and takes no slot
+// (so `%#@a@ %@` reads argument 1 with `%@`, not argument 2).
+private func createFormatParts(_ formatString: String, referencesConsumeArguments: Bool) -> [FormatPart]? {
 	let s = Array(formatString.unicodeScalars)
 	var slots = FormatSlots()
 	var i = 0
@@ -223,7 +230,7 @@ private func createFormatParts(_ formatString: String) -> [FormatPart]? {
 			// `%#@` as a `#`-flagged `%@` object conversion, so fall through to the generic scan below.
 			if end < s.count, end > j + 2, s[(j + 2)..<end].allSatisfy(isReferenceNameScalar) {
 				let name = String(String.UnicodeScalarView(s[(j + 2)..<end]))
-				guard slots.add(.reference(name), at: position) else { return nil }
+				guard slots.add(.reference(name), at: position, consumesSlot: referencesConsumeArguments) else { return nil }
 				i = end + 1
 				continue
 			}

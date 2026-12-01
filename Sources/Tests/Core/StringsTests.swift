@@ -322,10 +322,27 @@ class StringsTests: XCTestCase {
         XCTAssert("100% done".isSafeFormatString(arguments: [5]))
     }
 
-    func testIsSafeFormatStringAcceptsReferenceSlot() {
+    func testIsSafeFormatStringTreatsReferenceAsPlainTextWithoutSlot() {
+        // `String(format:)` prints `%#@name@` literally and consumes no argument.
         XCTAssert("%#@n@".isSafeFormatString(arguments: [3]))
-        XCTAssertFalse("%#@n@ %#@m@".isSafeFormatString(arguments: [3]))
-        XCTAssertFalse("%#@n@".isSafeFormatString(arguments: ["Alice"]))
+        XCTAssert("%#@n@".isSafeFormatString(arguments: ["Alice"]))
+        XCTAssert("%#@n@ %#@m@".isSafeFormatString(arguments: [3]))
+        XCTAssert("%#@n@ %d".isSafeFormatString(arguments: [3]))
+        XCTAssert("%1$#@a@ %2$@".isSafeFormatString(arguments: [3, "Groceries"]))
+    }
+
+    func testIsSafeFormatStringRejectsObjectSpecifierAfterReferenceReadingScalar() {
+        // The reference takes no slot, so `%@` reads argument 1 (`3`) and would crash.
+        let arguments: [CVarArg] = [3, "Groceries"]
+        let formats = ["%#@a@ in %@", "%#@a@%@", "%#@a_1@ %@", "%#@a@ %-3@", "%#@a@ %#@ @", "%#@a@ %#@b@ %@"]
+        for format in formats {
+            XCTAssertFalse(format.isSafeFormatString(arguments: arguments), format)
+        }
+    }
+
+    func testIsSafeFormatStringReferenceThenScalarSpecifierUsesFirstArgument() {
+        XCTAssert("%#@a@ %d".isSafeFormatString(arguments: [3, "Groceries"]))
+        XCTAssertFalse("%#@a@ %d".isSafeFormatString(arguments: ["Groceries", 3]))
     }
 
     func testIsSafeFormatStringRejectsPercentInsideReferenceName() {
