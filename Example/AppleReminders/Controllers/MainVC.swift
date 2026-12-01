@@ -64,15 +64,18 @@ final class MainVC: UIViewController {
         setupNavBar()
 
         // TEST ONLY (CWE-134 manual repro) - do not merge.
-        // Three probe lines in the nav bar: the app passes arguments to cw_localized(with:), so a translation
+        // Probe lines in the nav bar: the app passes arguments to cw_localized(with:), so a translation
         // downloaded from Crowdin reaches String(format:). Each line is a separate UILabel (tracked by real-time preview).
+        // The last two keys come from cwe134_plural_probe.xcstrings (plural substitutions).
         let debugStack = UIStackView(arrangedSubviews: [
             "Items: %d".cw_localized(with: [3]),
             "Delete %@?".cw_localized(with: ["Groceries"]),
-            "%@ has %d items".cw_localized(with: ["Groceries", 3])
+            "%@ has %d items".cw_localized(with: ["Groceries", 3]),
+            "%lld files in %@".cw_localized(with: [5, "Docs"]),
+            "%lld files in %lld folders".cw_localized(with: [5, 3])
         ].map { text -> UILabel in
             let label = UILabel()
-            label.font = .systemFont(ofSize: 10)
+            label.font = .systemFont(ofSize: 8)
             label.adjustsFontSizeToFitWidth = true
             label.minimumScaleFactor = 0.5
             label.textAlignment = .center

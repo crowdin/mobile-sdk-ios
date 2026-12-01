@@ -100,3 +100,5 @@
 "You do not have any lists. To create a new one, press the \"Add List\" button" = "You do not have any lists. To create a new one, press the \"Add List\" button[en][L]";
 "Items: %d" = "Items: %d[en][L]";
 "%@ has %d items" = "%@ has %d items[en][L]";
+"%lld files in %@" = "%lld files in %@[en][L]";
+"%lld files in %lld folders" = "%lld files in %lld folders[en][L]";

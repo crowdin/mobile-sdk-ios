@@ -100,3 +100,5 @@
 "You do not have any lists. To create a new one, press the \"Add List\" button" = "У вас немає жодного списку. Щоб створити новий, натисніть кнопку \"Додати список\"[uk][L]";
 "Items: %d" = "Елементів: %d[uk][L]";
 "%@ has %d items" = "%@: %d елементів[uk][L]";
+"%lld files in %@" = "%lld файлів у %@[uk][L]";
+"%lld files in %lld folders" = "%lld файлів у %lld теках[uk][L]";
