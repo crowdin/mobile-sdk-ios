@@ -36,7 +36,13 @@ enum FormatPart: Equatable {
 	///   - firstSequentialSlot: 1-based slot of the first non-positional specifier; for a plural
 	///     variant, the slot of the selecting reference.
 	static func formatParts(formatString: String, referencesConsumeArguments: Bool = true, firstSequentialSlot: Int = 1) -> [FormatPart]? {
-		return createFormatParts(formatString, referencesConsumeArguments: referencesConsumeArguments, firstSequentialSlot: firstSequentialSlot)
+		return createFormatParts(formatString, referencesConsumeArguments: referencesConsumeArguments, firstSequentialSlot: firstSequentialSlot)?.parts
+	}
+
+	/// `formatParts` of a `.stringsdict` string, plus the name of every `%#@name@` occurrence in order
+	/// (repeats included: Foundation expands each one, even when they share a slot).
+	static func formatPartsAndReferences(formatString: String, firstSequentialSlot: Int = 1) -> (parts: [FormatPart], references: [String])? {
+		return createFormatParts(formatString, referencesConsumeArguments: true, firstSequentialSlot: firstSequentialSlot)
 	}
 }
 
@@ -189,9 +195,10 @@ private func isReferenceNameScalar(_ scalar: Unicode.Scalar) -> Bool {
 // - positions > `maxPositionalIndex` or widths/precisions > `maxFieldWidth`
 // Unknown conversions (e.g. `%y`) are printed literally by CoreFoundation and skipped.
 // With `referencesConsumeArguments == false`, `%#@name@` is literal text and takes no slot.
-private func createFormatParts(_ formatString: String, referencesConsumeArguments: Bool, firstSequentialSlot: Int) -> [FormatPart]? {
+private func createFormatParts(_ formatString: String, referencesConsumeArguments: Bool, firstSequentialSlot: Int) -> (parts: [FormatPart], references: [String])? {
 	let s = Array(formatString.unicodeScalars)
 	var slots = FormatSlots(firstSequentialSlot: firstSequentialSlot)
+	var references = [String]()
 	var i = 0
 
 	func isDigit(_ index: Int) -> Bool {
@@ -239,6 +246,7 @@ private func createFormatParts(_ formatString: String, referencesConsumeArgument
 			if end < s.count, end > j + 2, s[(j + 2)..<end].allSatisfy(isReferenceNameScalar) {
 				let name = String(String.UnicodeScalarView(s[(j + 2)..<end]))
 				guard slots.add(.reference(name), at: position, consumesSlot: referencesConsumeArguments) else { return nil }
+				if referencesConsumeArguments { references.append(name) }
 				i = end + 1
 				continue
 			}
@@ -283,5 +291,5 @@ private func createFormatParts(_ formatString: String, referencesConsumeArgument
 		i = j + 1
 	}
 
-	return slots.parts
+	return (slots.parts, references)
 }

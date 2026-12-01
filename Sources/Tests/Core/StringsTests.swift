@@ -575,8 +575,8 @@ class StringsTests: XCTestCase {
         XCTAssertFalse(variantsAreSafe(format: "%@ %#@n@", variants: ["%d items"], arguments: [5, "Docs"]))
     }
 
-    func testPluralVariantsNestingAReferenceAreRejected() {
-        // Fuzz: ` у %#@m@%@` crashed Foundation; nested references are dropped.
+    func testPluralVariantsNestingAnUnknownVariableAreRejected() {
+        // Fuzz: ` у %#@m@%@` crashed Foundation; `m` is undefined, so it takes no argument.
         XCTAssertFalse(PluralsFormatValidator.isSafe(entry: pluralEntry(variants: ["other": " у %#@m@%@"])))
         XCTAssertFalse(variantsAreSafe(variants: ["%d %#@m@"], arguments: [5, "Docs"]))
     }
@@ -585,17 +585,6 @@ class StringsTests: XCTestCase {
         // Fuzz: variable formatted at slots 1 and 2, so `%d %ld` at slot 2 reads slot 3.
         XCTAssertFalse(variantsAreSafe(format: "%#@n@ %#@n@ in ", variants: ["%d %ld"], arguments: [3, 3]))
         XCTAssert(variantsAreSafe(format: "%#@n@ %#@n@ in ", variants: ["%d"], arguments: [3, 3]))
-    }
-
-    func testRuntimeVariantCheckCoversNestedDeviceVariants() {
-        let entry: [AnyHashable: Any] = [
-            "NSStringLocalizedFormatKey": "%#@n@",
-            "n": ["NSStringFormatSpecTypeKey": "NSStringDeviceSpecificRuleType",
-                  "iphone": ["NSStringFormatSpecTypeKey": "NSStringPluralRuleType", "NSStringFormatValueTypeKey": "d", "other": "%d items %@"],
-                  "other": "%d items"] as [AnyHashable: Any]
-        ]
-        XCTAssertFalse(PluralsFormatValidator.areVariantsSafe(entry: entry, arguments: [5]))
-        XCTAssert(PluralsFormatValidator.areVariantsSafe(entry: entry, arguments: [5, "Docs"]))
     }
 
     func testRuntimeVariantCheckMatchesFoundationForReportCase() {
@@ -628,5 +617,106 @@ class StringsTests: XCTestCase {
         ]
         let sanitized = PluralsFormatValidator.sanitized(plurals)
         XCTAssertEqual(Set(sanitized.keys), ["good"])
+    }
+
+    // MARK: References between variables (report 5)
+
+    private func pluralVariable(valueType: String = "lld", _ variants: [String: String]) -> [String: Any] {
+        var variable: [String: Any] = ["NSStringFormatSpecTypeKey": "NSStringPluralRuleType", "NSStringFormatValueTypeKey": valueType]
+        variants.forEach { variable[$0.key] = $0.value }
+        return variable
+    }
+
+    /// `.xcstrings` substitution nesting another one: "5 files in 3 folders".
+    private var nestedEntry: [AnyHashable: Any] {
+        return ["NSStringLocalizedFormatKey": "%#@arg1@",
+                "arg1": pluralVariable(["one": "%1$lld file in %2$#@arg2@", "other": "%1$lld files in %2$#@arg2@"]),
+                "arg2": pluralVariable(["one": "%2$lld folder", "other": "%2$lld folders"])]
+    }
+
+    func testPluralsValidatorRejectsReferenceToUnknownVariable() {
+        // Foundation takes no argument for `%#@arg@`, so `%@` reads the number and crashes.
+        let entry: [AnyHashable: Any] = ["NSStringLocalizedFormatKey": "%#@arg@ in %@",
+                                         "arg1": pluralVariable(["one": "%lld file", "other": "%lld files"])]
+        XCTAssertFalse(PluralsFormatValidator.isSafe(entry: entry))
+        XCTAssertFalse(PluralsFormatValidator.areVariantsSafe(entry: entry, arguments: [5, "Docs"]))
+    }
+
+    func testPluralsValidatorRejectsReferenceToMalformedVariable() {
+        // Each crashes Foundation for `%#@a@ in %@` with [5, "Docs"].
+        let noValueType: [String: Any] = ["NSStringFormatSpecTypeKey": "NSStringPluralRuleType", "one": "%d file", "other": "%d files"]
+        var nestedRule = pluralVariable(["one": "%lld file"])
+        nestedRule["other"] = ["x": "%lld files"]
+        let deviceSpecific: [String: Any] = ["NSStringFormatSpecTypeKey": "NSStringDeviceSpecificRuleType",
+                                             "iphone": pluralVariable(valueType: "d", ["other": "%d items %@"]),
+                                             "other": "%d items"]
+        let variables: [Any] = ["junk", ["x"], 7, [String: Any](), noValueType, nestedRule, deviceSpecific]
+        for variable in variables {
+            let entry: [AnyHashable: Any] = ["NSStringLocalizedFormatKey": "%#@a@ in %@", "a": variable]
+            XCTAssertFalse(PluralsFormatValidator.isSafe(entry: entry), "\(variable)")
+            XCTAssertFalse(PluralsFormatValidator.areVariantsSafe(entry: entry, arguments: [5, "Docs"]), "\(variable)")
+        }
+    }
+
+    func testPluralsValidatorKeepsNestedReferenceToAnotherVariable() {
+        XCTAssert(PluralsFormatValidator.isSafe(entry: nestedEntry))
+        XCTAssert(PluralsFormatValidator.areVariantsSafe(entry: nestedEntry, arguments: [5, 3]))
+        // Unpositioned: `%#@arg2@` takes slot 2 and its `%lld` starts there.
+        let unpositioned: [AnyHashable: Any] = ["NSStringLocalizedFormatKey": "%#@arg1@",
+                                                "arg1": pluralVariable(["other": "%lld files in %#@arg2@"]),
+                                                "arg2": pluralVariable(["other": "%lld folders"])]
+        XCTAssert(PluralsFormatValidator.isSafe(entry: unpositioned))
+        XCTAssert(PluralsFormatValidator.areVariantsSafe(entry: unpositioned, arguments: [5, 3]))
+    }
+
+    func testNestedReferenceMatchesFoundation() {
+        let bundle = DictionaryBundle(path: NSTemporaryDirectory() + "plural-\(UUID().uuidString)", fileName: "Localizable.stringsdict", dictionary: ["k": nestedEntry])
+        defer { bundle.remove() }
+        let plural = bundle.bundle?.localizedString(forKey: "k", value: nil, table: nil) ?? ""
+        XCTAssertEqual(String(format: plural, locale: Locale(identifier: "en"), arguments: [5, 3] as [CVarArg]), "5 files in 3 folders")
+    }
+
+    func testRuntimeVariantCheckFollowsNestedReferences() {
+        XCTAssertFalse(PluralsFormatValidator.areVariantsSafe(entry: nestedEntry, arguments: [5]), "nested variable reads past arguments")
+        XCTAssertFalse(PluralsFormatValidator.areVariantsSafe(entry: nestedEntry, arguments: [5, "Docs"]), "nested plural reads an object as a number")
+        var objectInNested = nestedEntry
+        objectInNested["arg2"] = pluralVariable(["other": "%2$lld in %3$@"])
+        XCTAssert(PluralsFormatValidator.areVariantsSafe(entry: objectInNested, arguments: [5, 3, "Docs"]))
+        XCTAssertFalse(PluralsFormatValidator.areVariantsSafe(entry: objectInNested, arguments: [5, 3, 4]), "`%@` on an Int crashes")
+    }
+
+    func testPluralsValidatorRejectsNestedReferenceContradictingTheFormatKey() {
+        // Slot 2 is `%@` in the key, so a nested plural there would read an object as a number.
+        let entry: [AnyHashable: Any] = ["NSStringLocalizedFormatKey": "%#@a@ %@",
+                                         "a": pluralVariable(["other": "%lld in %#@b@"]),
+                                         "b": pluralVariable(["other": "%lld"])]
+        XCTAssertFalse(PluralsFormatValidator.isSafe(entry: entry))
+    }
+
+    func testPluralsValidatorRejectsReferenceCycles() {
+        // Foundation recurses until it crashes.
+        let selfReference: [AnyHashable: Any] = ["NSStringLocalizedFormatKey": "%#@a@",
+                                                 "a": pluralVariable(valueType: "d", ["other": "%#@a@"])]
+        let twoStep: [AnyHashable: Any] = ["NSStringLocalizedFormatKey": "%#@a@",
+                                           "a": pluralVariable(valueType: "d", ["other": "%2$#@b@"]),
+                                           "b": pluralVariable(valueType: "d", ["other": "%1$#@a@"])]
+        XCTAssertFalse(PluralsFormatValidator.isSafe(entry: selfReference))
+        XCTAssertFalse(PluralsFormatValidator.isSafe(entry: twoStep))
+        XCTAssertFalse(PluralsFormatValidator.areVariantsSafe(entry: twoStep, arguments: [5, 3]))
+    }
+
+    func testPluralsValidatorRejectsExponentialExpansion() {
+        // Each level expands the next one twice: 2^20 expansions hang `String(format:)` for seconds.
+        func chain(depth: Int) -> [AnyHashable: Any] {
+            var entry: [AnyHashable: Any] = ["NSStringLocalizedFormatKey": "%#@v0@"]
+            for level in 0..<depth {
+                let variant = level == depth - 1 ? "%1$d" : "%1$#@v\(level + 1)@ %1$#@v\(level + 1)@"
+                entry["v\(level)"] = pluralVariable(valueType: "d", ["other": variant])
+            }
+            return entry
+        }
+        XCTAssert(PluralsFormatValidator.isSafe(entry: chain(depth: 3)))
+        XCTAssertFalse(PluralsFormatValidator.isSafe(entry: chain(depth: 20)))
+        XCTAssertFalse(PluralsFormatValidator.areVariantsSafe(entry: chain(depth: 20), arguments: [5]))
     }
 }

@@ -238,87 +238,90 @@ enum PluralsFormatValidator {
     /// Single numeric conversion with optional length modifier.
     private static let valueTypeRegEx = try? NSRegularExpression(pattern: "^(?:hh|h|ll|l|q|L|z|t|j)?[dDiuUoOxXaAeEfFgG]$")
 
+    /// Caps the text expanded from references: Foundation expands every `%#@name@` occurrence,
+    /// so nested references grow exponentially and hang `String(format:)`.
+    private static let maxExpandedLength = 50_000
+
     static func sanitized(_ plurals: [AnyHashable: Any]) -> [AnyHashable: Any] {
         return plurals.filter { isSafe(entry: $0.value) }
     }
 
+    /// A variant may read any slot (arguments are checked at runtime), but slots the key declares keep their kind.
     static func isSafe(entry: Any) -> Bool {
-        guard let dictionary = entry as? [AnyHashable: Any],
-              let format = dictionary[formatKey] as? String,
-              let formatParts = FormatPart.formatParts(formatString: format) else { return false }
-        return dictionary.allSatisfy { key, value in
-            if let key = key as? String, key == formatKey { return true }
-            guard let variable = value as? [AnyHashable: Any] else { return true }
-            return referenceSlots(of: key as? String, in: formatParts).allSatisfy {
-                isSafe(variable: variable, slot: $0, formatParts: formatParts)
-            }
-        }
+        return allVariants(of: entry) { parts, formatParts in isConsistent(parts, with: formatParts) }
     }
 
     /// Runtime check: every variant fits `arguments` (count and types). `isSafe(entry:)` can't know them.
     static func areVariantsSafe(entry: Any, arguments: [CVarArg]) -> Bool {
+        return allVariants(of: entry) { parts, _ in parts.areCompatible(with: arguments) }
+    }
+
+    /// Follows every `%#@name@` from the format key into its variable's variants, nested ones included, and calls
+    /// `check` with each variant's slots (unpositioned ones start at the reference's slot) and the key's slots.
+    /// `false` if the entry is malformed, a reference names no valid variable (Foundation then takes no argument
+    /// for it or crashes), references form a cycle (endless recursion), the expansion is too long, or `check` fails.
+    private static func allVariants(of entry: Any, satisfy check: ([FormatPart], [FormatPart]) -> Bool) -> Bool {
         guard let dictionary = entry as? [AnyHashable: Any],
               let format = dictionary[formatKey] as? String,
-              let formatParts = FormatPart.formatParts(formatString: format) else { return false }
-        return dictionary.allSatisfy { key, value in
-            if let key = key as? String, key == formatKey { return true }
-            guard let variable = value as? [AnyHashable: Any] else { return true }
-            let variants = self.variants(of: variable)
-            return referenceSlots(of: key as? String, in: formatParts).allSatisfy { slot in
-                variants.allSatisfy { variant in
-                    guard let parts = variantParts(variant, slot: slot) else { return false }
-                    return parts.areCompatible(with: arguments)
+              let formatKeyScan = FormatPart.formatPartsAndReferences(formatString: format) else { return false }
+        var followed = Set<String>() // "name:slot" pairs already checked
+        var path = [String]() // variables being expanded
+        var expandedLengths = [String: Int]() // longest expansion of each variable
+
+        /// Checks the variables `string` references; returns its expanded length, or `nil` if unsafe.
+        func expand(_ string: String, _ scan: (parts: [FormatPart], references: [String])) -> Int? {
+            for (index, part) in scan.parts.enumerated() {
+                guard case .reference(let name) = part else { continue }
+                guard !path.contains(name) else { return nil }
+                guard followed.insert("\(name):\(index + 1)").inserted else { continue }
+                guard let variants = variants(of: dictionary[name]) else { return nil }
+                path.append(name)
+                var longest = 0
+                for variant in variants {
+                    guard let variantScan = FormatPart.formatPartsAndReferences(formatString: variant, firstSequentialSlot: index + 1),
+                          check(variantScan.parts, formatKeyScan.parts),
+                          let length = expand(variant, variantScan) else { return nil }
+                    longest = max(longest, length)
                 }
+                path.removeLast()
+                expandedLengths[name] = longest
             }
-        }
-    }
-
-    /// 1-based slots of every `%#@name@` in the key (a variable referenced twice is formatted twice); `[1]` if unreferenced.
-    /// Foundation binds a variant's non-positional specifiers starting at the reference's slot.
-    private static func referenceSlots(of name: String?, in formatParts: [FormatPart]) -> [Int] {
-        guard let name = name else { return [1] }
-        let slots = formatParts.enumerated().filter { $0.element == .reference(name) }.map { $0.offset + 1 }
-        return slots.isEmpty ? [1] : slots
-    }
-
-    /// Slots read by a variant; `nil` if malformed or it nests a `%#@name@` (not modelled, so rejected).
-    private static func variantParts(_ variant: String, slot: Int) -> [FormatPart]? {
-        guard let parts = FormatPart.formatParts(formatString: variant, firstSequentialSlot: slot) else { return nil }
-        for part in parts { if case .reference = part { return nil } }
-        return parts
-    }
-
-    /// All variant strings of a variable, including nested rules (e.g. device-specific).
-    private static func variants(of variable: [AnyHashable: Any]) -> [String] {
-        return variable.flatMap { key, value -> [String] in
-            if let key = key as? String, key == specTypeKey || key == valueTypeKey { return [] }
-            if let nested = value as? [AnyHashable: Any] { return variants(of: nested) }
-            if let variant = value as? String { return [variant] }
-            return []
-        }
-    }
-
-    private static func isSafe(variable: [AnyHashable: Any], slot: Int, formatParts: [FormatPart]) -> Bool {
-        return variable.allSatisfy { key, value in
-            if let key = key as? String, key == specTypeKey { return true }
-            if let key = key as? String, key == valueTypeKey {
-                guard let valueType = value as? String, let regEx = valueTypeRegEx else { return false }
-                return regEx.firstMatch(in: valueType, options: [], range: NSRange(location: 0, length: (valueType as NSString).length)) != nil
+            var length = string.utf16.count
+            for name in scan.references {
+                length += expandedLengths[name] ?? 0
+                guard length <= maxExpandedLength else { return nil }
             }
-            if let nested = value as? [AnyHashable: Any] {
-                return isSafe(variable: nested, slot: slot, formatParts: formatParts)
-            }
-            guard let variant = value as? String else { return true }
-            return isSafe(variant: variant, slot: slot, formatParts: formatParts)
+            return length
         }
+        return expand(format, formatKeyScan) != nil
     }
 
-    /// A variant may read any slot (arguments are checked at runtime), but slots the key declares keep their kind.
-    private static func isSafe(variant: String, slot: Int, formatParts: [FormatPart]) -> Bool {
-        guard let parts = variantParts(variant, slot: slot) else { return false }
+    /// Variants of a referenced variable; `nil` unless it is a dictionary with a numeric value type and only
+    /// string values. Foundation crashes on other shapes, or takes no argument without a value type.
+    private static func variants(of variable: Any?) -> [String]? {
+        guard let variable = variable as? [AnyHashable: Any],
+              let valueType = variable[valueTypeKey] as? String,
+              let regEx = valueTypeRegEx,
+              regEx.firstMatch(in: valueType, options: [], range: NSRange(location: 0, length: (valueType as NSString).length)) != nil
+        else { return nil }
+        var variants = [String]()
+        for (key, value) in variable {
+            guard let variant = value as? String else { return nil }
+            if let key = key as? String, key == specTypeKey || key == valueTypeKey { continue }
+            variants.append(variant)
+        }
+        return variants
+    }
+
+    private static func isConsistent(_ parts: [FormatPart], with formatParts: [FormatPart]) -> Bool {
         for (index, part) in parts.enumerated() where index < formatParts.count {
-            guard case .spec(let specifier) = part, specifier != .topType else { continue }
-            guard isConsistent(specifier, with: formatParts[index]) else { return false }
+            switch part {
+            case .spec(let specifier):
+                guard specifier == .topType || isConsistent(specifier, with: formatParts[index]) else { return false }
+            case .reference:
+                // A nested reference reads a number.
+                guard isConsistent(.int, with: formatParts[index]) else { return false }
+            }
         }
         return true
     }

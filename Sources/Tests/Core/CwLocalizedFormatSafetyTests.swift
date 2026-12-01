@@ -193,11 +193,18 @@ class CwLocalizedFormatSafetyTests: XCTestCase {
 
     // MARK: - Plural (.stringsdict) translations
 
-    /// Starts the SDK with a real Foundation plural lookup for `key`.
-    private func startSDK(pluralKey key: String, format: String = "%#@n@", variants: [String: String]) {
-        var variable: [String: Any] = ["NSStringFormatSpecTypeKey": "NSStringPluralRuleType", "NSStringFormatValueTypeKey": "d"]
+    private func pluralVariable(valueType: String = "d", _ variants: [String: String]) -> [String: Any] {
+        var variable: [String: Any] = ["NSStringFormatSpecTypeKey": "NSStringPluralRuleType", "NSStringFormatValueTypeKey": valueType]
         variants.forEach { variable[$0.key] = $0.value }
-        let entry: [AnyHashable: Any] = ["NSStringLocalizedFormatKey": format, "n": variable]
+        return variable
+    }
+
+    private func startSDK(pluralKey key: String, format: String = "%#@n@", variants: [String: String]) {
+        startSDK(pluralKey: key, entry: ["NSStringLocalizedFormatKey": format, "n": pluralVariable(variants)])
+    }
+
+    /// Starts the SDK with a real Foundation plural lookup of `entry` for `key`.
+    private func startSDK(pluralKey key: String, entry: [AnyHashable: Any]) {
         let bundle = DictionaryBundle(path: NSTemporaryDirectory() + "plural-\(UUID().uuidString)", fileName: "Localizable.stringsdict", dictionary: [key: entry])
         pluralBundles.append(bundle)
         startSDK(translations: [key: bundle.bundle?.localizedString(forKey: key, value: nil, table: nil) ?? ""])
@@ -233,5 +240,29 @@ class CwLocalizedFormatSafetyTests: XCTestCase {
         startSDK(pluralKey: key, variants: ["one": "%d файл у %@", "other": "%d файлів у %@"])
 
         XCTAssertEqual(key.cw_localized(with: [5, 6]), key, "`%@` on an Int would crash")
+    }
+
+    /// Report 5: a form nesting another substitution must still be shown.
+    func testCwLocalizedKeepsPluralTranslationWithNestedReference() {
+        let key = "__cwe134_plural_nested_reference_key__"
+        startSDK(pluralKey: key, entry: [
+            "NSStringLocalizedFormatKey": "%#@arg1@",
+            "arg1": pluralVariable(valueType: "lld", ["one": "%1$lld file in %2$#@arg2@", "other": "%1$lld files in %2$#@arg2@"]),
+            "arg2": pluralVariable(valueType: "lld", ["one": "%2$lld folder", "other": "%2$lld folders"])
+        ])
+
+        XCTAssertEqual(key.cw_localized(with: [5, 3]), "5 files in 3 folders")
+        XCTAssertEqual(key.cw_localized(with: [5]), key, "the nested form would read past the arguments")
+    }
+
+    /// Report 5: `%#@arg@` with no `arg` variable takes no argument, so `%@` would read the number and crash.
+    func testCwLocalizedFallsBackWhenPluralKeyReferencesUnknownVariable() {
+        let key = "__cwe134_plural_unknown_variable_key__"
+        startSDK(pluralKey: key, entry: [
+            "NSStringLocalizedFormatKey": "%#@arg@ in %@",
+            "arg1": pluralVariable(valueType: "lld", ["one": "%lld file", "other": "%lld files"])
+        ])
+
+        XCTAssertEqual(key.cw_localized(with: [5, "Docs"]), key)
     }
 }
