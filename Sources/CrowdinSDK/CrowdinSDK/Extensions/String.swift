@@ -65,20 +65,33 @@ extension String {
         return String(format: safeValue, locale: String.crowdinLocale, arguments: arguments)
     }
 
+    /// `true` if Foundation will resolve `%#@name@` in `self` when formatting it.
+    ///
+    /// Only strings returned by a `.stringsdict` lookup (`__NSLocalizedString`) carry the plural rules;
+    /// the reference then takes an argument slot. In any other string `String(format:)` prints `%#@name@`
+    /// literally and consumes no argument. Mirrors Foundation: it checks the same bridged `NSString` object.
+    var resolvesPluralReferences: Bool {
+        return NSStringFromClass(type(of: self as NSString)).contains("LocalizedString")
+    }
+
     /// Returns `true` if all specifiers in `self` are covered by `arguments` and match their expected types.
     func isSafeFormatString(arguments: [CVarArg]) -> Bool {
+        return isSafeFormatString(arguments: arguments, referencesConsumeArguments: resolvesPluralReferences)
+    }
+
+    /// - Parameter referencesConsumeArguments: whether `%#@name@` takes an argument slot (plural string)
+    ///   or is printed as plain text (any other string).
+    func isSafeFormatString(arguments: [CVarArg], referencesConsumeArguments: Bool) -> Bool {
         // `nil` indicates a malformed or oversized specifier.
-        // `self` is already resolved (plural variants are expanded by `NSLocalizedString`), so a leftover
-        // `%#@name@` is printed as plain text by `String(format:)` and consumes no argument.
-        guard let parts = FormatPart.formatParts(formatString: self, referencesConsumeArguments: false) else { return false }
+        guard let parts = FormatPart.formatParts(formatString: self, referencesConsumeArguments: referencesConsumeArguments) else { return false }
         guard parts.count <= arguments.count else { return false }
         for (index, part) in parts.enumerated() {
             switch part {
             case .spec(let specifier):
                 guard specifier.isCompatible(with: arguments[index]) else { return false }
             case .reference:
-                // Unreachable: references take no slot when `referencesConsumeArguments` is false.
-                return false
+                // Stringsdict plural references format numeric values; reject non-scalars.
+                guard FormatSpecifier.isDefinitelyScalar(arguments[index]) else { return false }
             }
         }
         return true

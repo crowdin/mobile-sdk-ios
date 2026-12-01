@@ -240,7 +240,8 @@ private func createFormatParts(_ formatString: String, referencesConsumeArgument
 		// (allowing arbitrary order and 3+ length chars like `%lllp`).
 		while j < s.count {
 			let ch = s[j]
-			if "-+ #0'".unicodeScalars.contains(ch) {
+			// `'` is not a flag: CoreFoundation prints `%'d` literally as `'d` and consumes no argument.
+			if "-+ #0".unicodeScalars.contains(ch) {
 				j += 1
 			} else if ch == "*" || ch == "$" {
 				return nil

@@ -413,6 +413,16 @@ class StringsTests: XCTestCase {
         XCTAssert("%llld".isSafeFormatString(arguments: [42]))
     }
 
+    func testIsSafeFormatStringTreatsApostropheAsLiteralNotFlag() {
+        // CoreFoundation prints `%'d` as `'d` and consumes no argument, so a following `%@` reads argument 1.
+        XCTAssertEqual(String(format: "%'d", arguments: [3]), "'d")
+        XCTAssert("%'d".isSafeFormatString(arguments: []))
+        XCTAssertFalse("%'d %@".isSafeFormatString(arguments: [3, "Groceries"]))
+        XCTAssertFalse("%'d%@".isSafeFormatString(arguments: [3, "Groceries"]))
+        XCTAssertFalse("%'ld %@".isSafeFormatString(arguments: [3, "Groceries"]))
+        XCTAssert("%'d %@".isSafeFormatString(arguments: ["Groceries"]))
+    }
+
     func testIsSafeFormatStringRejectsPositionalDollarAfterModifiers() {
         XCTAssertFalse("%+1$d".isSafeFormatString(arguments: [42]))
         XCTAssertFalse("%1$2$d".isSafeFormatString(arguments: [1, 2]))
@@ -439,6 +449,39 @@ class StringsTests: XCTestCase {
         var variable: [String: Any] = ["NSStringFormatSpecTypeKey": "NSStringPluralRuleType", "NSStringFormatValueTypeKey": valueType]
         variants.forEach { variable[$0.key] = $0.value }
         return ["NSStringLocalizedFormatKey": format, "n": variable]
+    }
+
+    // MARK: Real `.stringsdict` lookups: `%#@name@` takes an argument slot
+
+    /// Looks `key` up in a real stringsdict bundle, so the result is Foundation's plural-aware string.
+    private func pluralString(format: String) -> String {
+        let entry = pluralEntry(format: format, variants: ["one": "%d item", "other": "%d items"])
+        let path = NSTemporaryDirectory() + "plural-\(UUID().uuidString)"
+        let bundle = DictionaryBundle(path: path, fileName: "Localizable.stringsdict", dictionary: ["k": entry])
+        defer { bundle.remove() }
+        return bundle.bundle?.localizedString(forKey: "k", value: nil, table: nil) ?? ""
+    }
+
+    func testPluralStringIsRecognizedAndReferenceTakesSlot() {
+        let plural = pluralString(format: "%#@n@ in %@")
+        XCTAssert(plural.resolvesPluralReferences)
+        XCTAssertFalse("%#@n@ in %@".resolvesPluralReferences)
+        XCTAssertEqual(String(format: plural, locale: Locale(identifier: "en"), arguments: [3, "Groceries"] as [CVarArg]), "3 items in Groceries")
+        XCTAssert(plural.isSafeFormatString(arguments: [3, "Groceries"]))
+        XCTAssertFalse(plural.isSafeFormatString(arguments: ["Groceries", 3]), "reference must read a scalar")
+    }
+
+    func testPluralStringRejectsSpecifierBeyondArguments() {
+        // Reference reads argument 1, so `%@` reads argument 2, which does not exist: Foundation would crash.
+        let plural = pluralString(format: "%#@n@ in %@")
+        XCTAssertFalse(plural.isSafeFormatString(arguments: [3]))
+        XCTAssertFalse(plural.isSafeFormatString(arguments: ["Groceries"]))
+    }
+
+    func testPlainStringReferenceTakesNoSlotWhilePluralStringDoes() {
+        // Same text, different Foundation behavior: only the plural-aware string consumes an argument.
+        XCTAssertFalse("%#@n@ in %@".isSafeFormatString(arguments: [3, "Groceries"]))
+        XCTAssert(pluralString(format: "%#@n@ in %@").isSafeFormatString(arguments: [3, "Groceries"]))
     }
 
     func testPluralsValidatorAcceptsOrdinaryEntry() {
