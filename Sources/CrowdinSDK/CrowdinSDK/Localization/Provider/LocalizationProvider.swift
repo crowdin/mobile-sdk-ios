@@ -26,6 +26,12 @@ protocol LocalizationProviderProtocol {
     func key(for string: String) -> String?
     func values(for string: String, with format: String) -> [Any]?
     func set(string: String, for key: String)
+    /// Plural entry for `key` as written to the plurals bundle; `nil` if missing or dropped as unsafe.
+    func pluralEntry(for key: String) -> [AnyHashable: Any]?
+}
+
+extension LocalizationProviderProtocol {
+    func pluralEntry(for key: String) -> [AnyHashable: Any]? { return nil }
 }
 
 class LocalizationProvider: NSObject, LocalizationProviderProtocol {
@@ -152,7 +158,9 @@ class LocalizationProvider: NSObject, LocalizationProviderProtocol {
 		pluralsBundle?.remove()
 		pluralsFolder.directories.forEach { try? $0.remove() }
         let localizationFolderName = localStorage.localization + String.minus + UUID().uuidString
-        pluralsBundle = DictionaryBundle(path: pluralsFolder.path + String.pathDelimiter + localizationFolderName, fileName: Strings.localizableStringsdict.rawValue, dictionary: self.plurals)
+        pluralsBundle = DictionaryBundle(path: pluralsFolder.path + String.pathDelimiter + localizationFolderName,
+                                        fileName: Strings.localizableStringsdict.rawValue,
+                                        dictionary: PluralsFormatValidator.sanitized(self.plurals))
     }
 
     // Setup strings
@@ -193,6 +201,11 @@ class LocalizationProvider: NSObject, LocalizationProviderProtocol {
         return string
     }
 
+    func pluralEntry(for key: String) -> [AnyHashable: Any]? {
+        guard let entry = plurals[key] as? [AnyHashable: Any], PluralsFormatValidator.isSafe(entry: entry) else { return nil }
+        return entry
+    }
+
     func key(for string: String) -> String? {
         var key = stringsDataSource.findKey(for: string)
         guard key == nil else { return key }
@@ -211,5 +224,119 @@ class LocalizationProvider: NSObject, LocalizationProviderProtocol {
     func set(string: String, for key: String) {
         self.localStorage.strings[key] = string
         stringsDataSource.update(with: self.strings)
+    }
+}
+
+/// Validates `.stringsdict` entries against CWE-134 before writing to the plurals bundle.
+/// `cw_safeFormat` only sees `NSStringLocalizedFormatKey`, so variants must be vetted here
+/// to prevent reading past `arguments` or misinterpreting types. Unsafe entries are dropped.
+enum PluralsFormatValidator {
+    private static let formatKey = "NSStringLocalizedFormatKey"
+    private static let valueTypeKey = "NSStringFormatValueTypeKey"
+    private static let specTypeKey = "NSStringFormatSpecTypeKey"
+
+    /// Single numeric conversion with optional length modifier.
+    private static let valueTypeRegEx = try? NSRegularExpression(pattern: "^(?:hh|h|ll|l|q|L|z|t|j)?[dDiuUoOxXaAeEfFgG]$")
+
+    /// Caps the text expanded from references: Foundation expands every `%#@name@` occurrence,
+    /// so nested references grow exponentially and hang `String(format:)`.
+    private static let maxExpandedLength = 50_000
+
+    static func sanitized(_ plurals: [AnyHashable: Any]) -> [AnyHashable: Any] {
+        return plurals.filter { isSafe(entry: $0.value) }
+    }
+
+    /// A variant may read any slot (arguments are checked at runtime), but slots the key declares keep their kind.
+    static func isSafe(entry: Any) -> Bool {
+        return allVariants(of: entry) { parts, formatParts in isConsistent(parts, with: formatParts) }
+    }
+
+    /// Runtime check: every variant fits `arguments` (count and types). `isSafe(entry:)` can't know them.
+    static func areVariantsSafe(entry: Any, arguments: [CVarArg]) -> Bool {
+        return allVariants(of: entry) { parts, _ in parts.areCompatible(with: arguments) }
+    }
+
+    /// Follows every `%#@name@` from the format key into its variable's variants, nested ones included, and calls
+    /// `check` with each variant's slots (unpositioned ones start at the reference's slot) and the key's slots.
+    /// `false` if the entry is malformed, a reference names no valid variable (Foundation then takes no argument
+    /// for it or crashes), references form a cycle (endless recursion), the expansion is too long, or `check` fails.
+    private static func allVariants(of entry: Any, satisfy check: ([FormatPart], [FormatPart]) -> Bool) -> Bool {
+        guard let dictionary = entry as? [AnyHashable: Any],
+              let format = dictionary[formatKey] as? String,
+              let formatKeyScan = FormatPart.formatPartsAndReferences(formatString: format) else { return false }
+        var followed = Set<String>() // "name:slot" pairs already checked
+        var path = [String]() // variables being expanded
+        var expandedLengths = [String: Int]() // longest expansion of each variable
+
+        /// Checks the variables `string` references; returns its expanded length, or `nil` if unsafe.
+        func expand(_ string: String, _ scan: (parts: [FormatPart], references: [String])) -> Int? {
+            for (index, part) in scan.parts.enumerated() {
+                guard case .reference(let name) = part else { continue }
+                guard !path.contains(name) else { return nil }
+                guard followed.insert("\(name):\(index + 1)").inserted else { continue }
+                guard let variants = variants(of: dictionary[name]) else { return nil }
+                path.append(name)
+                var longest = 0
+                for variant in variants {
+                    guard let variantScan = FormatPart.formatPartsAndReferences(formatString: variant, firstSequentialSlot: index + 1),
+                          check(variantScan.parts, formatKeyScan.parts),
+                          let length = expand(variant, variantScan) else { return nil }
+                    longest = max(longest, length)
+                }
+                path.removeLast()
+                expandedLengths[name] = longest
+            }
+            var length = string.utf16.count
+            for name in scan.references {
+                length += expandedLengths[name] ?? 0
+                guard length <= maxExpandedLength else { return nil }
+            }
+            return length
+        }
+        return expand(format, formatKeyScan) != nil
+    }
+
+    /// Variants of a referenced variable; `nil` unless it is a dictionary with a numeric value type and only
+    /// string values. Foundation crashes on other shapes, or takes no argument without a value type.
+    private static func variants(of variable: Any?) -> [String]? {
+        guard let variable = variable as? [AnyHashable: Any],
+              let valueType = variable[valueTypeKey] as? String,
+              let regEx = valueTypeRegEx,
+              regEx.firstMatch(in: valueType, options: [], range: NSRange(location: 0, length: (valueType as NSString).length)) != nil
+        else { return nil }
+        var variants = [String]()
+        for (key, value) in variable {
+            guard let variant = value as? String else { return nil }
+            if let key = key as? String, key == specTypeKey || key == valueTypeKey { continue }
+            variants.append(variant)
+        }
+        return variants
+    }
+
+    private static func isConsistent(_ parts: [FormatPart], with formatParts: [FormatPart]) -> Bool {
+        for (index, part) in parts.enumerated() where index < formatParts.count {
+            switch part {
+            case .spec(let specifier):
+                guard specifier == .topType || isConsistent(specifier, with: formatParts[index]) else { return false }
+            case .reference:
+                // A nested reference reads a number.
+                guard isConsistent(.int, with: formatParts[index]) else { return false }
+            }
+        }
+        return true
+    }
+
+    private static func isNumeric(_ specifier: FormatSpecifier) -> Bool {
+        return specifier == .int || specifier == .uInt || specifier == .double
+    }
+
+    private static func isConsistent(_ specifier: FormatSpecifier, with declared: FormatPart) -> Bool {
+        switch declared {
+        case .reference:
+            return isNumeric(specifier)
+        case .spec(let declaredSpecifier):
+            if declaredSpecifier == .topType { return true }
+            return declaredSpecifier == specifier || (isNumeric(declaredSpecifier) && isNumeric(specifier))
+        }
     }
 }
