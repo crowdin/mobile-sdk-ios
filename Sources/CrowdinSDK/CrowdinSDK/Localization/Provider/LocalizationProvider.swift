@@ -23,15 +23,21 @@ protocol LocalizationProviderProtocol {
     func deintegrate()
     func setLocalization(_ localization: String, completion: @escaping ((Error?) -> Void))
     func localizedString(for key: String) -> String?
+    /// `localizedString(for:)` with the arguments it reads, which must match the bundled string's for it to be used.
+    func translation(for key: String) -> LocalizedTranslation?
     func key(for string: String) -> String?
     func values(for string: String, with format: String) -> [Any]?
     func set(string: String, for key: String)
-    /// Plural entry for `key` as written to the plurals bundle; `nil` if missing or dropped as unsafe.
-    func pluralEntry(for key: String) -> [AnyHashable: Any]?
 }
 
 extension LocalizationProviderProtocol {
-    func pluralEntry(for key: String) -> [AnyHashable: Any]? { return nil }
+    /// For providers without plurals: `localizedString(for:)` read as a plain string. A value with a `%#@name@`
+    /// reference may be a `.stringsdict` lookup with unknown variants, so it has no signature.
+    func translation(for key: String) -> LocalizedTranslation? {
+        guard let value = localizedString(for: key) else { return nil }
+        let isPlain = FormatSignature.scan(value, referencesReadArguments: true)?.references.isEmpty == true
+        return LocalizedTranslation(value: value, signature: isPlain ? FormatSignature(value) : nil)
+    }
 }
 
 class LocalizationProvider: NSObject, LocalizationProviderProtocol {
@@ -53,6 +59,8 @@ class LocalizationProvider: NSObject, LocalizationProviderProtocol {
     var pluralsBundle: DictionaryBundleProtocol?
     var stringsDataSource: AnyLocalizationDataSource<[String: String]>
     var pluralsDataSource: AnyLocalizationDataSource<[AnyHashable: Any]>
+    /// Signatures of the entries in `pluralsBundle`, read once per bundle rather than on every lookup.
+    private let pluralSignatures = Atomic<(bundle: AnyObject?, signatures: [AnyHashable: FormatSignature])>((nil, [:]))
 
     required init(localization: String, localStorage: LocalLocalizationStorageProtocol, remoteStorage: RemoteLocalizationStorageProtocol) {
         self.localization = localization
@@ -62,6 +70,11 @@ class LocalizationProvider: NSObject, LocalizationProviderProtocol {
         self.stringsDataSource = AnyLocalizationDataSource(StringsLocalizationDataSource(strings: [:]))
         self.pluralsDataSource = AnyLocalizationDataSource(PluralsLocalizationDataSource(plurals: [:]))
         super.init()
+        // Key detection formats the plurals bundle's string for a key, not `NSLocalizedString`'s: in a UI test runner,
+        // where screenshots are taken, the main bundle has none of the app's strings.
+        self.pluralsDataSource = AnyLocalizationDataSource(PluralsLocalizationDataSource(plurals: [:]) { [weak self] key in
+            self?.pluralFormat(for: key)
+        })
         self.refreshLocalization()
     }
 
@@ -149,8 +162,8 @@ class LocalizationProvider: NSObject, LocalizationProviderProtocol {
     // Setup plurals
     private
     func setupPlurals() {
-        pluralsDataSource.update(with: plurals)
         setupPluralsBundle()
+        pluralsDataSource.update(with: pluralsBundle?.dictionary ?? [:])
     }
 
     private
@@ -158,9 +171,14 @@ class LocalizationProvider: NSObject, LocalizationProviderProtocol {
 		pluralsBundle?.remove()
 		pluralsFolder.directories.forEach { try? $0.remove() }
         let localizationFolderName = localStorage.localization + String.minus + UUID().uuidString
-        pluralsBundle = DictionaryBundle(path: pluralsFolder.path + String.pathDelimiter + localizationFolderName,
-                                        fileName: Strings.localizableStringsdict.rawValue,
-                                        dictionary: PluralsFormatValidator.sanitized(self.plurals))
+        // Entries Foundation can't format safely whatever the arguments are left out.
+        let plurals = PluralsFormatValidator.validated(self.plurals)
+        let bundle = DictionaryBundle(path: pluralsFolder.path + String.pathDelimiter + localizationFolderName,
+                                      fileName: Strings.localizableStringsdict.rawValue,
+                                      dictionary: plurals.plurals)
+        // Before the bundle is looked up in.
+        pluralSignatures.mutate { $0 = (bundle, plurals.signatures) }
+        pluralsBundle = bundle
     }
 
     // Setup strings
@@ -175,10 +193,15 @@ class LocalizationProvider: NSObject, LocalizationProviderProtocol {
 
     // Localization methods
     func localizedString(for key: String) -> String? {
+        return translation(for: key)?.value
+    }
+
+    func translation(for key: String) -> LocalizedTranslation? {
         // Check plurals first - if a key has plurals defined, those take precedence over simple strings
         // This fixes the issue where keys exist in both .strings and .stringsdict files
+        let pluralsBundle = self.pluralsBundle
         var string: String?
-        if let bundle = self.pluralsBundle?.bundle {
+        if let bundle = pluralsBundle?.bundle {
             // Use swizzled_LocalizedString only when Bundle is swizzled (methods are exchanged),
             // otherwise call localizedString directly to avoid infinite recursion.
             if Bundle.isSwizzled {
@@ -193,17 +216,32 @@ class LocalizationProvider: NSObject, LocalizationProviderProtocol {
                 string = nil
             }
         }
-        
-        // If no plural exists, fall back to simple strings
-        if string == nil {
-            string = self.strings[key]
+        if let string = string {
+            // Foundation formats the entry's variants with the app's arguments too.
+            return LocalizedTranslation(value: string, signature: pluralSignature(for: key, in: pluralsBundle))
         }
-        return string
+
+        // If no plural exists, fall back to simple strings
+        guard let string = self.strings[key] else { return nil }
+        return LocalizedTranslation(value: string, signature: FormatSignature(string))
     }
 
-    func pluralEntry(for key: String) -> [AnyHashable: Any]? {
-        guard let entry = plurals[key] as? [AnyHashable: Any], PluralsFormatValidator.isSafe(entry: entry) else { return nil }
-        return entry
+    /// Signature of the entry for `key` in `pluralsBundle`.
+    private func pluralSignature(for key: String, in pluralsBundle: DictionaryBundleProtocol?) -> FormatSignature? {
+        guard let pluralsBundle = pluralsBundle else { return nil }
+        let cache = pluralSignatures.value
+        // A lookup racing `setupPluralsBundle()` may hold another bundle.
+        guard cache.bundle === pluralsBundle as AnyObject else {
+            return pluralsBundle.dictionary[key].flatMap { PluralsFormatValidator.signature(of: $0) }
+        }
+        return cache.signatures[key]
+    }
+
+    /// The plurals bundle's string for `key`, which `String(format:)` formats with the entry's variants.
+    private func pluralFormat(for key: String) -> String? {
+        guard let bundle = pluralsBundle?.bundle else { return nil }
+        let format = bundle.cw_bundledString(forKey: key, value: nil, table: nil)
+        return format == key ? nil : format
     }
 
     func key(for string: String) -> String? {
@@ -224,119 +262,5 @@ class LocalizationProvider: NSObject, LocalizationProviderProtocol {
     func set(string: String, for key: String) {
         self.localStorage.strings[key] = string
         stringsDataSource.update(with: self.strings)
-    }
-}
-
-/// Validates `.stringsdict` entries against CWE-134 before writing to the plurals bundle.
-/// `cw_safeFormat` only sees `NSStringLocalizedFormatKey`, so variants must be vetted here
-/// to prevent reading past `arguments` or misinterpreting types. Unsafe entries are dropped.
-enum PluralsFormatValidator {
-    private static let formatKey = "NSStringLocalizedFormatKey"
-    private static let valueTypeKey = "NSStringFormatValueTypeKey"
-    private static let specTypeKey = "NSStringFormatSpecTypeKey"
-
-    /// Single numeric conversion with optional length modifier.
-    private static let valueTypeRegEx = try? NSRegularExpression(pattern: "^(?:hh|h|ll|l|q|L|z|t|j)?[dDiuUoOxXaAeEfFgG]$")
-
-    /// Caps the text expanded from references: Foundation expands every `%#@name@` occurrence,
-    /// so nested references grow exponentially and hang `String(format:)`.
-    private static let maxExpandedLength = 50_000
-
-    static func sanitized(_ plurals: [AnyHashable: Any]) -> [AnyHashable: Any] {
-        return plurals.filter { isSafe(entry: $0.value) }
-    }
-
-    /// A variant may read any slot (arguments are checked at runtime), but slots the key declares keep their kind.
-    static func isSafe(entry: Any) -> Bool {
-        return allVariants(of: entry) { parts, formatParts in isConsistent(parts, with: formatParts) }
-    }
-
-    /// Runtime check: every variant fits `arguments` (count and types). `isSafe(entry:)` can't know them.
-    static func areVariantsSafe(entry: Any, arguments: [CVarArg]) -> Bool {
-        return allVariants(of: entry) { parts, _ in parts.areCompatible(with: arguments) }
-    }
-
-    /// Follows every `%#@name@` from the format key into its variable's variants, nested ones included, and calls
-    /// `check` with each variant's slots (unpositioned ones start at the reference's slot) and the key's slots.
-    /// `false` if the entry is malformed, a reference names no valid variable (Foundation then takes no argument
-    /// for it or crashes), references form a cycle (endless recursion), the expansion is too long, or `check` fails.
-    private static func allVariants(of entry: Any, satisfy check: ([FormatPart], [FormatPart]) -> Bool) -> Bool {
-        guard let dictionary = entry as? [AnyHashable: Any],
-              let format = dictionary[formatKey] as? String,
-              let formatKeyScan = FormatPart.formatPartsAndReferences(formatString: format) else { return false }
-        var followed = Set<String>() // "name:slot" pairs already checked
-        var path = [String]() // variables being expanded
-        var expandedLengths = [String: Int]() // longest expansion of each variable
-
-        /// Checks the variables `string` references; returns its expanded length, or `nil` if unsafe.
-        func expand(_ string: String, _ scan: (parts: [FormatPart], references: [String])) -> Int? {
-            for (index, part) in scan.parts.enumerated() {
-                guard case .reference(let name) = part else { continue }
-                guard !path.contains(name) else { return nil }
-                guard followed.insert("\(name):\(index + 1)").inserted else { continue }
-                guard let variants = variants(of: dictionary[name]) else { return nil }
-                path.append(name)
-                var longest = 0
-                for variant in variants {
-                    guard let variantScan = FormatPart.formatPartsAndReferences(formatString: variant, firstSequentialSlot: index + 1),
-                          check(variantScan.parts, formatKeyScan.parts),
-                          let length = expand(variant, variantScan) else { return nil }
-                    longest = max(longest, length)
-                }
-                path.removeLast()
-                expandedLengths[name] = longest
-            }
-            var length = string.utf16.count
-            for name in scan.references {
-                length += expandedLengths[name] ?? 0
-                guard length <= maxExpandedLength else { return nil }
-            }
-            return length
-        }
-        return expand(format, formatKeyScan) != nil
-    }
-
-    /// Variants of a referenced variable; `nil` unless it is a dictionary with a numeric value type and only
-    /// string values. Foundation crashes on other shapes, or takes no argument without a value type.
-    private static func variants(of variable: Any?) -> [String]? {
-        guard let variable = variable as? [AnyHashable: Any],
-              let valueType = variable[valueTypeKey] as? String,
-              let regEx = valueTypeRegEx,
-              regEx.firstMatch(in: valueType, options: [], range: NSRange(location: 0, length: (valueType as NSString).length)) != nil
-        else { return nil }
-        var variants = [String]()
-        for (key, value) in variable {
-            guard let variant = value as? String else { return nil }
-            if let key = key as? String, key == specTypeKey || key == valueTypeKey { continue }
-            variants.append(variant)
-        }
-        return variants
-    }
-
-    private static func isConsistent(_ parts: [FormatPart], with formatParts: [FormatPart]) -> Bool {
-        for (index, part) in parts.enumerated() where index < formatParts.count {
-            switch part {
-            case .spec(let specifier):
-                guard specifier == .topType || isConsistent(specifier, with: formatParts[index]) else { return false }
-            case .reference:
-                // A nested reference reads a number.
-                guard isConsistent(.int, with: formatParts[index]) else { return false }
-            }
-        }
-        return true
-    }
-
-    private static func isNumeric(_ specifier: FormatSpecifier) -> Bool {
-        return specifier == .int || specifier == .uInt || specifier == .double
-    }
-
-    private static func isConsistent(_ specifier: FormatSpecifier, with declared: FormatPart) -> Bool {
-        switch declared {
-        case .reference:
-            return isNumeric(specifier)
-        case .spec(let declaredSpecifier):
-            if declaredSpecifier == .topType { return true }
-            return declaredSpecifier == specifier || (isNumeric(declaredSpecifier) && isNumeric(specifier))
-        }
     }
 }

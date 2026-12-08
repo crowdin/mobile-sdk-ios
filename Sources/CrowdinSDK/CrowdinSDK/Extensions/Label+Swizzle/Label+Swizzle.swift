@@ -72,9 +72,8 @@ extension CWLabel {
                 self.subscribeForRealtimeUpdatesIfNeeded()
             }
 
-            if let key = localizationKey, let string = Localization.current.localizedString(for: key), string.isFormated {
-                self.localizationValues = Localization.current.findValues(for: text, with: string)
-            }
+            // Realtime updates format their text with these values, so none are kept from a previous text.
+            self.localizationValues = localizationKey.flatMap { Localization.current.realtimeValues(in: text, for: $0) }
         } else {
             self.localizationKey = nil
             self.localizationValues = nil

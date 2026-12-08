@@ -64,7 +64,35 @@ class XliffDictionaryParser {
                 }
             }
         }
-        return (strings, plurals)
+        return (strings, plurals.mapValues { ($0 as? [AnyHashable: Any]).map(inferringValueTypes) ?? $0 })
+    }
+
+    /// XLIFF has no value types, so each plural variable above reads its number as "u". Sets the type to the one
+    /// the variable's variants read the number as, if any: "u" would contradict `%ld` variants, for example.
+    private static func inferringValueTypes(_ entry: [AnyHashable: Any]) -> [AnyHashable: Any] {
+        guard let format = entry["NSStringLocalizedFormatKey"] as? String,
+              var references = FormatSignature.scan(format, referencesReadArguments: true)?.references else { return entry }
+        var entry = entry
+        var visited = Set<String>()
+        while let reference = references.popLast() {
+            guard visited.insert(reference.name).inserted, var variable = entry[reference.name] as? [AnyHashable: Any] else { continue }
+            var valueType: String?
+            for (key, value) in variable.sorted(by: { "\($0.key)" < "\($1.key)" }) {
+                guard let rule = key as? String, rule != "NSStringFormatValueTypeKey", rule != "NSStringFormatSpecTypeKey",
+                      let variant = value as? String,
+                      // Unpositioned conversions in a variant start at its reference's argument, the number.
+                      let scan = FormatSignature.scan(variant, referencesReadArguments: true, firstSequentialSlot: reference.slot) else { continue }
+                references.append(contentsOf: scan.references)
+                valueType = valueType ?? scan.conversions.first(where: {
+                    $0.slot == reference.slot && FormatSignature.Argument(valueType: $0.valueType) != nil
+                })?.valueType
+            }
+            if let valueType = valueType {
+                variable["NSStringFormatValueTypeKey"] = valueType
+                entry[reference.name] = variable
+            }
+        }
+        return entry
     }
 }
 

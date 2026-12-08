@@ -72,9 +72,15 @@ class StringsLocalizationDataSource: LocalizationDataSourceProtocol {
             }
             // Formated strings
             for (key, value) in self._strings {
-                if String.findMatch(for: value, with: string) {
+                // The values fit only the translation they are read with, so it is formatted rather than
+                // `NSLocalizedString(key)`, which a UI test runner, with none of the app's strings, doesn't localize.
+                // `String(format:)` crashes or hangs on translations outside the allow-list. A plain string's
+                // reference reads no argument, yet a value would be read for it.
+                if String.findMatch(for: value, with: string),
+                   FormatSignature.scan(value, referencesReadArguments: true)?.references.isEmpty == true {
                     if let values = String.findValues(for: string, with: value) {
-                        if let args = values as? [CVarArg], key.cw_localized(with: args) == string {
+                        // swiftlint:disable force_cast
+                        if String(format: value, locale: String.crowdinLocale, arguments: values as! [CVarArg]) == string {
                             result = key
                             return
                         }
@@ -120,8 +126,12 @@ class PluralsLocalizationDataSource: LocalizationDataSourceProtocol {
         }
     }
 
-    init(plurals: [AnyHashable: Any]) {
+    /// The string a key is localized to, which key detection formats with the values it reads.
+    private let localizedFormat: (String) -> String?
+
+    init(plurals: [AnyHashable: Any], localizedFormat: @escaping (String) -> String? = { NSLocalizedString($0, comment: .empty) }) {
         self._plurals = plurals
+        self.localizedFormat = localizedFormat
     }
 
     func update(with values: [AnyHashable: Any]) {
@@ -167,9 +177,11 @@ class PluralsLocalizationDataSource: LocalizationDataSourceProtocol {
                             return (key, [])
                         }
                     }
-                    if String.findMatch(for: formatedString, with: text), let values = String.findValues(for: text, with: formatedString) {
+                    if String.findMatch(for: formatedString, with: text), let values = String.findValues(for: text, with: formatedString),
+                       let format = localizedFormat(key) {
                         // Check if localized string is equal to text.
-                        if let args = values as? [CVarArg], key.cw_localized(with: args) == text {
+                        // swiftlint:disable force_cast
+                        if String(format: format, locale: String.crowdinLocale, arguments: values as! [CVarArg]) == text {
                             return (key, values)
                         }
                     }
