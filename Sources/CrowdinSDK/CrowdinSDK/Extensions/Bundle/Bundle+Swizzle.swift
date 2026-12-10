@@ -38,16 +38,13 @@ extension Bundle {
             Thread.current.threadDictionary[Bundle.swizzledMethodProcessingKey] = nil
         }
         
-        var translation = Localization.current?.localizedString(for: key)
-        if translation == nil {
-            translation = swizzled_LocalizedString(forKey: key, value: value, table: tableName)
-        }
-        return translation ?? key
+        // The original implementation: the string the app ships, which its format arguments are written for.
+        let bundled = swizzled_LocalizedString(forKey: key, value: value, table: tableName)
+        return Localization.current?.localizedString(for: key, replacing: bundled, in: self, table: tableName) ?? bundled
     }
 
-    /// Swizzles `localizedString(forKey:value:table:)`. No-op if already swizzled (calling `method_exchangeImplementations` twice would unswizzle).
+    /// Method for swizzling implementation for localizedString(forKey:value:table:) method.
     class func swizzle() {
-        guard !isSwizzled else { return }
         // swiftlint:disable force_unwrapping
         original = class_getInstanceMethod(self, #selector(Bundle.localizedString(forKey:value:table:)))!
         swizzled = class_getInstanceMethod(self, #selector(Bundle.swizzled_LocalizedString(forKey:value:table:)))!
@@ -60,19 +57,5 @@ extension Bundle {
         method_exchangeImplementations(swizzled, original)
         swizzled = nil
         original = nil
-    }
-
-    /// Returns the app's bundled localization for `key`, bypassing Crowdin OTA lookups.
-    /// Used as a safe fallback when an OTA format string fails validation against caller arguments.
-    static func bundledLocalizedString(forKey key: String, value: String? = nil, table tableName: String? = nil) -> String {
-        guard isSwizzled else {
-            return Bundle.main.localizedString(forKey: key, value: value, table: tableName)
-        }
-        let previousValue = Thread.current.threadDictionary[Bundle.swizzledMethodProcessingKey]
-        Thread.current.threadDictionary[Bundle.swizzledMethodProcessingKey] = true
-        defer {
-            Thread.current.threadDictionary[Bundle.swizzledMethodProcessingKey] = previousValue
-        }
-        return Bundle.main.localizedString(forKey: key, value: value, table: tableName)
     }
 }
