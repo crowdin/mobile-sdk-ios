@@ -173,6 +173,116 @@ class PluralsFormatValidatorTests: XCTestCase {
         XCTAssertEqual(arguments(entry(format: "%#@n@ %#@n@ in ", variants: ["other": "%d"])), [1: .int, 2: .int])
     }
 
+    func testRejectsUnpositionedConversionsAfterAPositionedReferenceInAVariantExceptOnArm64() {
+        // Foundation on x86_64 reads other arguments for these, and crashes on "%2$#@m@% d%s". arm64 reads the right
+        // ones: from the reference's argument on, as a positioned reference doesn't move them on.
+        let m = variable(valueType: "i", ["one": "%i x", "other": "%i xs"])
+        func entryWithM(format: String = "%2$#@n@ %1$d", _ variant: String, other: String = "%2$d files") -> [AnyHashable: Any] {
+            var entry = self.entry(format: format, variants: ["one": variant, "other": other])
+            entry["m"] = m
+            return entry
+        }
+        guard let string = strdup("s") else { return XCTFail("No memory for a C string") }
+        defer { free(string) }
+        let afterReference: [(entry: [AnyHashable: Any], arguments: [Int: FormatSignature.Argument], values: [CVarArg], text: String)] = [
+            (entryWithM("%2$#@m@ %d"), [1: .int, 2: .int], [7, 1], "1 x 1 7"),
+            (entryWithM("%d %2$#@m@ %d"), [1: .int, 2: .int, 3: .int], [7, 1, 9], "1 1 x 9 7"),
+            // With a locale, Foundation ignores the space flag, as it does without a reference.
+            (entryWithM("%2$#@m@% d%s"), [1: .int, 2: .int, 3: .cString], [7, 1, string], "1 x1s 7"),
+            // Also under a reference to the first argument.
+            (entryWithM(format: "%#@n@", "%1$#@m@ %d", other: "%d files"), [1: .int], [1], "1 x 1")
+        ]
+        for test in afterReference {
+            #if arch(arm64)
+            XCTAssertEqual(arguments(test.entry), test.arguments, test.text)
+            XCTAssertEqual(format(test.entry, test.values), test.text)
+            #else
+            XCTAssertNil(arguments(test.entry), test.text)
+            #endif
+        }
+        // Before one, as macOS nests plurals: "%1$#@rows@" with "%lu rows, %2$#@columns@".
+        let nested: [AnyHashable: Any] = ["NSStringLocalizedFormatKey": "%1$#@rows@",
+                                          "rows": variable(valueType: "lu", ["one": "%lu row, %2$#@columns@", "other": "%lu rows, %2$#@columns@"]),
+                                          "columns": variable(valueType: "lu", ["one": "%lu column", "other": "%lu columns"])]
+        XCTAssertEqual(arguments(nested), [1: .long, 2: .long])
+        XCTAssertEqual(format(nested, [3, 1]), "3 rows, 1 column")
+        // All positioned, or an unpositioned reference.
+        var positioned = entry(format: "%2$#@n@ %1$d", variants: ["one": "%2$#@m@ %3$d", "other": "%2$d files"])
+        positioned["m"] = m
+        XCTAssertEqual(arguments(positioned), [1: .int, 2: .int, 3: .int])
+        XCTAssertEqual(format(positioned, [7, 1, 9]), "1 x 9 7")
+        var unpositioned = entry(format: "%2$#@n@ %1$d", variants: ["one": "%#@m@ %3$d", "other": "%2$d files"])
+        unpositioned["m"] = m
+        XCTAssertEqual(arguments(unpositioned), [1: .int, 2: .int, 3: .int])
+        XCTAssertEqual(format(unpositioned, [7, 1, 9]), "1 x 9 7")
+    }
+
+    func testFormatKeysMayMixPositionedReferencesWithUnpositionedConversions() {
+        // Xcode compiles "%@ has %#@arg2@" in a String Catalog to "%@ has %2$#@arg2@", and a translation
+        // "%#@arg2@ у %@" to "%2$#@arg2@ у %@": the conversions read from the first argument on.
+        let variants = ["one": "%2$lld item", "other": "%2$lld items"]
+        let catalog = entry(format: "%@ has %2$#@n@", valueType: "lld", variants: variants)
+        XCTAssertEqual(arguments(catalog), [1: .object, 2: .longLong])
+        XCTAssertEqual(format(catalog, ["Docs", 5]), "Docs has 5 items")
+        let reordered = entry(format: "%2$#@n@ у %@", valueType: "lld", variants: variants)
+        XCTAssertEqual(arguments(reordered), [1: .object, 2: .longLong])
+        XCTAssertEqual(format(reordered, ["Docs", 5]), "5 items у Docs")
+        // A reference does not move them on: after "%1$#@n@" a conversion reads the first argument again.
+        let number = ["one": "%1$lld item", "other": "%1$lld items"]
+        let again = entry(format: "%1$#@n@ of %lld", valueType: "lld", variants: number)
+        XCTAssertEqual(arguments(again), [1: .longLong])
+        XCTAssertEqual(format(again, [5, 7]), "5 items of 5")
+        // So "%1$#@n@ for %@" reads the number as an object, and `String(format:)` crashes.
+        XCTAssertNil(arguments(entry(format: "%1$#@n@ for %@", valueType: "lld", variants: number)))
+    }
+
+    func testRejectsArgumentsAboveADoubleOnlyVariantsReadExceptOnArm64() {
+        // Foundation steps over the arguments below a reference's, and below the format key's, as integers unless the
+        // format key reads them. Above a double, x86_64 then reads 0, the double, or memory past the arguments; arm64,
+        // where every argument takes one 8-byte slot, reads the right one.
+        let m = variable(["one": "%d m", "other": "%d ms"])
+        let k = variable(valueType: "f", ["one": "%.1f k", "other": "%.1f ks"])
+        let c = variable(["one": "%2$d c %3$.1f", "other": "%2$d cs %3$.1f"])
+        func entryWithVariables(_ format: String, _ variant: String) -> [AnyHashable: Any] {
+            var entry = self.entry(format: format, variants: ["one": variant, "other": variant])
+            entry["m"] = m
+            entry["k"] = k
+            entry["c"] = c
+            return entry
+        }
+        let misread: [(entry: [AnyHashable: Any], arguments: [CVarArg], text: String)] = [
+            (entryWithVariables("%#@n@", "%d %.1f a %#@m@"), [2, 1.5, 3], "2 1.5 a 3 ms"),
+            (entryWithVariables("%#@n@", "%d %.1f a %3$#@m@"), [2, 1.5, 3], "2 1.5 a 3 ms"),
+            (entryWithVariables("%#@n@", "%1$d %2$.1f a %3$#@m@"), [2, 1.5, 3], "2 1.5 a 3 ms"),
+            (entryWithVariables("%#@n@", "%d a %#@k@ b %#@m@"), [2, 1.5, 3], "2 a 1.5 ks b 3 ms"),
+            // x86_64 reads (null) for "%3$@".
+            (entryWithVariables("%#@n@ %3$@", "%d %.1f items"), [3, 1.5, "kg"], "3 1.5 items kg"),
+            // A conversion also knows the arguments its own string reads, but not those only nested variants read:
+            // with c "%2$d c %3$.1f", x86_64 reads 0 for "%4$d" and (null) for "%4$@".
+            (entryWithVariables("%#@n@", "%1$d a %2$#@c@ b %4$d"), [7, 2, 2.5, 9], "7 a 2 cs 2.5 b 9"),
+            (entryWithVariables("%#@n@", "%1$d a %2$#@c@ b %4$@"), [7, 2, 2.5, "z"], "7 a 2 cs 2.5 b z")
+        ]
+        for test in misread {
+            #if arch(arm64)
+            XCTAssertNotNil(arguments(test.entry), test.text)
+            XCTAssertEqual(format(test.entry, test.arguments), test.text)
+            #else
+            XCTAssertNil(arguments(test.entry), test.text)
+            #endif
+        }
+        var nested = entry(variants: ["one": "%1$d a %2$#@c@", "other": "%1$d a %2$#@c@"])
+        nested["c"] = variable(["one": "%2$d c %3$.1f %4$d", "other": "%2$d cs %3$.1f %4$d"])
+        XCTAssertEqual(arguments(nested), [1: .int, 2: .int, 3: .double, 4: .int])
+        XCTAssertEqual(format(nested, [7, 2, 2.5, 9]), "7 a 2 cs 2.5 9")
+        // It steps over a double the format key reads, and a variant's conversions read their arguments in order.
+        let catalog = entry(format: "%.1f km, %2$#@n@", valueType: "lld", variants: ["one": "%2$lld stop", "other": "%2$lld stops"])
+        XCTAssertEqual(arguments(catalog), [1: .double, 2: .longLong])
+        XCTAssertEqual(format(catalog, [2.5, 3]), "2.5 km, 3 stops")
+        let conversions = entry(variants: ["one": "%d file, %.1f MB, %d folders", "other": "%d files, %.1f MB, %d folders"])
+        XCTAssertEqual(arguments(conversions), [1: .int, 2: .double, 3: .int])
+        XCTAssertEqual(format(conversions, [3, 1.5, 2]), "3 files, 1.5 MB, 2 folders")
+    }
+
     func testRejectsReferenceCycles() {
         // Foundation recurses until it crashes.
         let selfReference: [AnyHashable: Any] = ["NSStringLocalizedFormatKey": "%#@a@",

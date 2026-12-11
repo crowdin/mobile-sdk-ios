@@ -212,6 +212,19 @@ class FormatSignatureTests: XCTestCase {
         XCTAssertEqual(String(format: "%%%d|%-3@|%5.1f", 7, "a", 1.5), "%7|a|  1.5")
     }
 
+    func testValuesAreAcceptedOnlyAsTheTypesTheirArgumentsAreReadAs() {
+        // swiftlint:disable:next force_unwrapping
+        let signature = FormatSignature("%f %d %@")!
+        XCTAssertTrue(signature.accepts([2.5, 4, "Docs"]))
+        XCTAssertTrue(signature.accepts([2.5]), "arguments past the values are not checked")
+        // On x86_64 a string passed for the double shifts the arguments after it: `%@` would read 4.
+        XCTAssertFalse(signature.accepts(["Docs", 4, "x"]))
+        XCTAssertFalse(signature.accepts([2.5, 4.0, "Docs"]))
+        XCTAssertFalse(signature.accepts([2.5, 4, 5]))
+        XCTAssertFalse(FormatSignature("%s")?.accepts(["Bob"]) ?? true)
+        XCTAssertFalse(FormatSignature("%p")?.accepts([0]) ?? true)
+    }
+
     // MARK: - Translations
 
     private func canReplace(_ translation: String, bundled: String) -> Bool {
@@ -222,7 +235,10 @@ class FormatSignatureTests: XCTestCase {
         let bundled = "Hello %@, you have %d messages"
         XCTAssertTrue(canReplace("Hallo %@, du hast %d Nachrichten", bundled: bundled))
         XCTAssertTrue(canReplace("%2$d Nachrichten für %1$@", bundled: bundled))
-        XCTAssertFalse(canReplace("Hallo %@", bundled: bundled), "reads only some of the arguments")
+        XCTAssertTrue(canReplace("Hallo %@", bundled: bundled), "leaves the last argument unread")
+        XCTAssertTrue(canReplace("Hallo %1$@", bundled: bundled), "leaves the last argument unread")
+        XCTAssertFalse(canReplace("%2$d Nachrichten", bundled: bundled), "skips the first argument")
+        XCTAssertFalse(canReplace("%d Nachrichten", bundled: bundled), "reads the first argument as another type")
         XCTAssertFalse(canReplace("Hallo %@ %x %x %x %x %x %x", bundled: bundled), "reads past the arguments")
         XCTAssertFalse(canReplace("Hallo %@ %@ %@ %@ %@", bundled: bundled), "reads past the arguments")
         XCTAssertFalse(canReplace("Hallo %d, du hast %@ Nachrichten", bundled: bundled), "reads them as other types")

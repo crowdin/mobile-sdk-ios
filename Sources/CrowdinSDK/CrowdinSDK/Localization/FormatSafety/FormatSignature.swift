@@ -8,8 +8,8 @@ import Foundation
 /// The arguments a format string reads: the C type of each argument, by 1-based position.
 ///
 /// The app writes its `String(format:)` arguments for the strings it ships, so a downloaded translation
-/// is used only where it reads the same arguments (see `LocalizedTranslation`). Signatures come from an
-/// allow-list of `%` sequences: a string with any other `%` sequence has no signature.
+/// is used only where it reads those arguments, or the first of them (see `LocalizedTranslation`). Signatures
+/// come from an allow-list of `%` sequences: a string with any other `%` sequence has no signature.
 struct FormatSignature: Equatable {
     /// The C type an argument is read as. Conversions that read the same type share a case.
     enum Argument: Equatable {
@@ -55,6 +55,12 @@ struct FormatSignature: Equatable {
         return true
     }
 
+    /// Whether this reads only the first arguments: every position from 1 up to its argument count,
+    /// each as the type `other` reads it as.
+    func isPrefix(of other: FormatSignature) -> Bool {
+        return arguments.allSatisfy { $0.key <= arguments.count && other.arguments[$0.key] == $0.value }
+    }
+
     /// Adds the arguments `other` reads.
     /// - Returns: `false` if `other` reads an argument as another type.
     mutating func formUnion(_ other: FormatSignature) -> Bool {
@@ -67,7 +73,7 @@ struct FormatSignature: Equatable {
 
 // MARK: - Reading format strings.
 extension FormatSignature {
-    /// A format string read by `scan(_:referencesReadArguments:firstSequentialSlot:)`.
+    /// A format string read by `scan(_:referencesReadArguments:firstSequentialSlot:isVariant:)`.
     struct Scan {
         var signature = FormatSignature.empty
         /// Every `%#@name@`, in order, with the argument it reads.
@@ -107,18 +113,33 @@ extension FormatSignature {
         }
     }
 
+    /// Whether Foundation reads other arguments for an unpositioned conversion after a positioned reference in a
+    /// plural variant. It does on x86_64 and reads the right ones on arm64; other architectures aren't checked, so
+    /// they're treated as x86_64.
+    private static let misreadsAfterPositionedReferences: Bool = {
+        #if arch(arm64)
+        return false
+        #else
+        return true
+        #endif
+    }()
+
     /// - Parameters:
     ///   - referencesReadArguments: `true` for a `.stringsdict` format key or variant, where `%#@name@` reads a number;
     ///     `false` for a plain string, where Foundation prints it as is.
     ///   - firstSequentialSlot: Position of the first unpositioned conversion; in a plural variant, its reference's.
+    ///   - isVariant: `true` for a plural variant, where, except on arm64, no unpositioned conversion may follow a
+    ///     positioned reference.
     /// - Returns: `nil` if `format` has a `%` sequence outside the allow-list, mixes positioned and
-    ///   unpositioned conversions, reads one argument as two types, or reads past `maxPosition`.
-    static func scan(_ format: String, referencesReadArguments: Bool, firstSequentialSlot: Int = 1) -> Scan? {
+    ///   unpositioned conversions, reads one argument as two types, or reads past `maxPosition`; for a variant, except
+    ///   on arm64, also if an unpositioned conversion follows a positioned reference.
+    static func scan(_ format: String, referencesReadArguments: Bool, firstSequentialSlot: Int = 1, isVariant: Bool = false) -> Scan? {
         let string = format as NSString
         var result = Scan()
         var nextSlot = firstSequentialSlot
         var isPositioned = false
         var isSequential = false
+        var isAfterPositionedReference = false
         var location = 0
         while true {
             let percent = string.range(of: "%", options: .literal, range: NSRange(location: location, length: string.length - location))
@@ -143,7 +164,15 @@ extension FormatSignature {
             guard slot <= maxPosition else { return nil }
             if let name = group(Group.reference) {
                 if referencesReadArguments {
-                    if position == nil { nextSlot += 1 }
+                    if position == nil {
+                        nextSlot += 1
+                    } else if isVariant && misreadsAfterPositionedReferences {
+                        // In a variant, Foundation on x86_64 reads other arguments for an unpositioned conversion after
+                        // a positioned reference, as in "%1$#@m@ %d". It reads the right ones before the reference, as
+                        // in macOS's own "%d %2$#@m@", and in a format key such as "%@ has %2$#@n@", which Xcode
+                        // compiles String Catalogs to.
+                        isAfterPositionedReference = true
+                    }
                     result.references.append((name, slot))
                 } else if position != nil {
                     // A plain string prints the reference as is, but Foundation still checks its position.
@@ -155,6 +184,7 @@ extension FormatSignature {
             guard let conversion = group(Group.conversion),
                   let argument = Argument(conversion: conversion, length: group(Group.length), flags: group(Group.flags) ?? "") else { return nil }
             if position == nil {
+                guard !isAfterPositionedReference else { return nil }
                 isSequential = true
                 nextSlot += 1
             } else {
@@ -237,6 +267,27 @@ extension FormatSignature.Argument {
     }
 }
 
+// MARK: - Values read from a text.
+extension FormatSignature {
+    /// Whether `values`, read from a text, can be formatted with: each is of the type its argument is read as.
+    /// On x86_64 a `Double` and an integer are passed in different registers, so a value of another type shifts the
+    /// arguments read after it, and `%@` may read a number. No value read from a text works as the pointer `%s` or
+    /// `%p` reads. Arguments past the values are not checked.
+    func accepts(_ values: [CVarArg]) -> Bool {
+        return arguments.allSatisfy { slot, argument in
+            guard slot <= values.count else { return true }
+            let value = values[slot - 1]
+            switch argument {
+            case .object: return value is String
+            case .double: return value is Double
+            case .cString, .pointer: return false
+            case .int, .long, .longLong, .size, .ptrdiff, .intmax, .legacyLong:
+                return value is Int || value is UInt || value is Int32
+            }
+        }
+    }
+}
+
 /// A downloaded translation, and the arguments it reads.
 struct LocalizedTranslation {
     let value: String
@@ -244,10 +295,14 @@ struct LocalizedTranslation {
     let signature: FormatSignature?
 
     /// Whether the app can use `value` where it uses the string it ships for the same key, whose signature is
-    /// `bundled` (`nil` if that string is outside the allow-list): `value` must read the same arguments, or none.
+    /// `bundled` (`nil` if that string is outside the allow-list): `value` must read the same arguments, only the
+    /// first of them, or none. Arguments left unread at the end are harmless. One skipped before a read argument
+    /// is not allowed: `String(format:)` doesn't know its type.
     /// `bundled` is evaluated only if `value` reads arguments.
     func canReplace(_ bundled: @autoclosure () -> FormatSignature?) -> Bool {
         guard let signature = signature else { return false }
-        return signature == .empty || signature == bundled()
+        if signature == .empty { return true }
+        guard let bundled = bundled() else { return false }
+        return signature == bundled || signature.isPrefix(of: bundled)
     }
 }
