@@ -96,23 +96,55 @@ class XcstringsParser {
 
                     plurals[key] = dict
                 } else if let pluralVariation = value.variations?.plural {
-                    var pluralDict = pluralVariation.mapValues({ $0.stringUnit.value })
-                    pluralDict[Keys.NSStringFormatSpecTypeKey.rawValue] = Strings.NSStringPluralRuleType.rawValue
-                    pluralDict[Keys.NSStringFormatValueTypeKey.rawValue] = pluralDict.values.map({ Self.formats(from: $0) }).filter({ $0.count > 0 }).first?.first ?? "u"
-
-                    var dict = [String: Any]()
+                    let variants = pluralVariation.mapValues({ $0.stringUnit.value })
+                    let sourceVariants = localizationStrings[key]?.localizations?[localizations.sourceLanguage]?.variations?.plural?.mapValues({ $0.stringUnit.value })
                     // Use a sanitized variable name to avoid issues with format specifiers in the key
                     let variableName = Self.sanitizeFormatVariable(key)
-                    dict[Keys.NSStringLocalizedFormatKey.rawValue] = "%#@\(variableName)@"
-                    dict[variableName] = pluralDict
-
-                    plurals[key] = dict
+                    plurals[key] = Self.pluralEntry(variants: variants, sourceVariants: sourceVariants ?? [:], key: key, variableName: variableName)
                 } else if let stringUnit = value.stringUnit {
                     strings[key] = stringUnit.value
                 }
             }
         }
         return (strings, plurals, nil)
+    }
+
+    /// The `.stringsdict` entry Xcode compiles a string varying by plural to. The number is the lowest argument the
+    /// variants read as a number: the variable reads it as their type, and the format key references it at its
+    /// position. Each variant then reads every argument at the position it has in the variant on its own.
+    private static func pluralEntry(variants: [String: String], sourceVariants: [String: String], key: String, variableName: String) -> [String: Any] {
+        // Variants may leave the number out: the source language's variants, or a key such as "%lld files", read it.
+        let number = Self.number(in: variants) ?? Self.number(in: sourceVariants) ?? Self.number(in: ["key": key])
+        let slot = number?.slot ?? 1
+        var variable: [String: Any] = slot == 1 ? variants : variants.mapValues({ Self.positioned($0) })
+        variable[Keys.NSStringFormatSpecTypeKey.rawValue] = Strings.NSStringPluralRuleType.rawValue
+        variable[Keys.NSStringFormatValueTypeKey.rawValue] = number?.valueType ?? "u"
+        let formatKey = slot == 1 ? "%#@\(variableName)@" : "%\(slot)$#@\(variableName)@"
+        return [Keys.NSStringLocalizedFormatKey.rawValue: formatKey, variableName: variable]
+    }
+
+    /// The lowest argument `strings` read as a number, and the length and conversion characters reading it.
+    private static func number(in strings: [String: String]) -> (slot: Int, valueType: String)? {
+        var number: (slot: Int, valueType: String)?
+        for (_, string) in strings.sorted(by: { $0.key < $1.key }) {
+            for conversion in FormatSignature.scan(string, referencesReadArguments: true)?.conversions ?? []
+            where conversion.slot < (number?.slot ?? .max) && FormatSignature.Argument(valueType: conversion.valueType) != nil {
+                number = (conversion.slot, conversion.valueType)
+            }
+        }
+        return number
+    }
+
+    /// `string` with a position for each conversion that has none: under a reference to a later argument,
+    /// Foundation would read them from that argument on.
+    private static func positioned(_ string: String) -> String {
+        guard let scan = FormatSignature.scan(string, referencesReadArguments: true) else { return string }
+        let positioned = NSMutableString(string: string)
+        for conversion in scan.conversions.reversed() {
+            guard let offset = conversion.positionOffset else { continue }
+            positioned.insert("\(conversion.slot)$", at: offset)
+        }
+        return positioned as String
     }
 
     static func parse(data: Data, localization: String) -> (strings: [String: String]?, plurals: [AnyHashable: Any]?, error: Error?) {

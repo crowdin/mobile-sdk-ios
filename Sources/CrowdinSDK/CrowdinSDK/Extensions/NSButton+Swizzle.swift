@@ -83,12 +83,9 @@ extension NSButton {
     func proceed(title: String?) {
         if let title = title {
             if let key = Localization.current.keyForString(title) {
-                // Try to find values for key (formated strings, plurals)
-                if let string = Localization.current.localizedString(for: key), string.isFormated {
-                    if let values = Localization.current.findValues(for: title, with: string) {
-                        self.localizationValues = values
-                    }
-                }
+                // Try to find values for key (formated strings, plurals). Realtime updates format their title with
+                // these values, so none are kept from a previous title.
+                self.localizationValues = Localization.current.realtimeValues(in: title, for: key)
                 self.localizationKey = key
             }
             self.subscribeForRealtimeUpdatesIfNeeded()

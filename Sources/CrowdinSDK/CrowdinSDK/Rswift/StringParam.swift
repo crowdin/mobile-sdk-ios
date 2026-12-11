@@ -112,7 +112,7 @@ private let referenceRegEx: NSRegularExpression = {
 
 let formatTypesRegEx: NSRegularExpression = {
 	let patternInt = "(?:h|hh|l|ll|q|z|t|j)?([dioux])" // %d/%i/%o/%u/%x with their optional length modifiers like in "%lld"
-	let patternFloat = "[aefg]"
+	let patternFloat = "l?[aefg]" // %a/%e/%f/%g, also as in "%lf"
 	let position = "([1-9]\\d*\\$)?" // like in "%3$" to make positional specifiers
 	let precision = "[-+]?\\d*(?:\\.\\d*)?" // precision like in "%1.2f" or "%012.10"
 	let reference = "#@([^@]+)@" // reference to NSStringFormatSpecType in .stringsdict
@@ -164,12 +164,15 @@ private func createFormatParts(_ formatString: String) -> [FormatPart] {
 			insertionPos = nextNonPositional
 			nextNonPositional += 1
 		}
+		// Foundation formats no argument past `FormatSignature.maxPosition`, and a part is added for every
+		// position up to this one: "%20000000$d" would take gigabytes.
+		guard insertionPos <= FormatSignature.maxPosition else { return [] }
 
 		let param: FormatPart?
 
 		if let reference = referenceRegEx.firstSubstring(input: str) {
 			param = FormatPart.reference(reference)
-		} else if let char = str.first, let fs = FormatSpecifier(formatChar: char) {
+		} else if let char = str.last, let fs = FormatSpecifier(formatChar: char) {
 			param = FormatPart.spec(fs)
 		} else {
 			param = nil

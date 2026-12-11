@@ -82,4 +82,11 @@ class StringsTests: XCTestCase {
             XCTAssert(result[0] as! UInt == 23, "Expect 23")
         }
     }
+
+    func testFindValuesForPositionPastTheArgumentsFoundationFormats() {
+        // A part is made for each position up to the one read: "%20000000$d" would take gigabytes.
+        XCTAssertTrue(FormatPart.formatParts(formatString: "Seite %20000000$d").isEmpty)
+        XCTAssertNil(String.findValues(for: "Seite 5", with: "Seite %20000000$d"))
+        XCTAssertEqual(FormatPart.formatParts(formatString: "%127$d").count, 127)
+    }
 }

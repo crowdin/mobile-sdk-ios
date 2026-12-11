@@ -72,10 +72,17 @@ class StringsLocalizationDataSource: LocalizationDataSourceProtocol {
             }
             // Formated strings
             for (key, value) in self._strings {
-                if String.findMatch(for: value, with: string) {
-                    if let values = String.findValues(for: string, with: value) {
-                        // swiftlint:disable force_cast
-                        if key.cw_localized(with: values as! [CVarArg]) == string {
+                // The values fit only the translation they are read with, so it is formatted rather than
+                // `NSLocalizedString(key)`, which a UI test runner, with none of the app's strings, doesn't localize.
+                // `String(format:)` crashes or hangs on translations outside the allow-list. A plain string's
+                // reference reads no argument, yet a value would be read for it.
+                // Value detection misses some specifiers, such as "% s", so the values may not fit what is read.
+                if String.findMatch(for: value, with: string),
+                   let scan = FormatSignature.scan(value, referencesReadArguments: true), scan.references.isEmpty {
+                    if let values = String.findValues(for: string, with: value) as? [CVarArg],
+                       scan.signature.arguments.keys.allSatisfy({ $0 <= values.count }),
+                       scan.signature.accepts(values) {
+                        if String(format: value, locale: String.crowdinLocale, arguments: values) == string {
                             result = key
                             return
                         }
@@ -121,8 +128,12 @@ class PluralsLocalizationDataSource: LocalizationDataSourceProtocol {
         }
     }
 
-    init(plurals: [AnyHashable: Any]) {
+    /// The string a key is localized to, which key detection formats with the values it reads.
+    private let localizedFormat: (String) -> String?
+
+    init(plurals: [AnyHashable: Any], localizedFormat: @escaping (String) -> String? = { NSLocalizedString($0, comment: .empty) }) {
         self._plurals = plurals
+        self.localizedFormat = localizedFormat
     }
 
     func update(with values: [AnyHashable: Any]) {
@@ -168,10 +179,12 @@ class PluralsLocalizationDataSource: LocalizationDataSourceProtocol {
                             return (key, [])
                         }
                     }
-                    if String.findMatch(for: formatedString, with: text), let values = String.findValues(for: text, with: formatedString) {
+                    if String.findMatch(for: formatedString, with: text),
+                       let values = String.findValues(for: text, with: formatedString) as? [CVarArg],
+                       let format = localizedFormat(key),
+                       let arguments = formatArguments(values, for: plural) {
                         // Check if localized string is equal to text.
-                        // swiftlint:disable force_cast
-                        if key.cw_localized(with: values as! [CVarArg]) == text {
+                        if String(format: format, locale: String.crowdinLocale, arguments: arguments) == text {
                             return (key, values)
                         }
                     }
@@ -180,6 +193,31 @@ class PluralsLocalizationDataSource: LocalizationDataSourceProtocol {
         }
         return (nil, nil)
     }
+
+    /// Arguments to format `plural` with, from the `values` read with one of its variants. The entry may read more:
+    /// the number in "5 file" matches "%d file" but selects "%d files in %@". Zeros stand in for the missing values,
+    /// and empty strings for `%@` and `%s`: in a variant, Foundation on x86_64 reads another value for a NULL one.
+    /// The values are read with the variant's own positions, which may not be the entry's: a variant of a reference
+    /// to argument 2 reads its first value at argument 2.
+    /// - Returns: `nil` if the entry has no signature, or a value is not of the type its argument is read as.
+    private func formatArguments(_ values: [CVarArg], for plural: [AnyHashable: Any]) -> [CVarArg]? {
+        guard let signature = PluralsFormatValidator.signature(of: plural) else { return nil }
+        guard signature.accepts(values) else { return nil }
+        var arguments = values
+        let lastSlot = signature.arguments.keys.max() ?? 0
+        while arguments.count < lastSlot {
+            switch signature.arguments[arguments.count + 1] {
+            case .double?: arguments.append(Double(0))
+            case .object?: arguments.append("")
+            case .cString?: arguments.append(PluralsLocalizationDataSource.emptyCString.utf8Start)
+            default: arguments.append(0)
+            }
+        }
+        return arguments
+    }
+
+    /// What `%s` reads where a value is missing.
+    private static let emptyCString: StaticString = ""
 
     private func valueForRule(_ rule: Rules) -> UInt {
         switch rule {

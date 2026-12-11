@@ -38,11 +38,9 @@ extension Bundle {
             Thread.current.threadDictionary[Bundle.swizzledMethodProcessingKey] = nil
         }
         
-        var translation = Localization.current?.localizedString(for: key)
-        if translation == nil {
-            translation = swizzled_LocalizedString(forKey: key, value: value, table: tableName)
-        }
-        return translation ?? key
+        // The original implementation: the string the app ships, which its format arguments are written for.
+        let bundled = swizzled_LocalizedString(forKey: key, value: value, table: tableName)
+        return Localization.current?.localizedString(for: key, replacing: bundled, in: self, table: tableName) ?? bundled
     }
 
     /// Method for swizzling implementation for localizedString(forKey:value:table:) method.

@@ -55,9 +55,31 @@ extension String {
 
 // MARK: - Formatting detection.
 extension String {
+    /// Replaces `%%` with `\u{1}`, so `formatTypesRegEx` finds a specifier right after a literal percent, as in `%%%d`.
+    /// Text searched for in a formatted string needs `\u{1}` turned back into `%`.
+    var formatStringWithMaskedLiteralPercents: String {
+        // Key detection masks every string on every scan: most have no `%%` and are returned without a copy.
+        var isAfterPercent = false
+        for byte in utf8 {
+            let isPercent = byte == UInt8(ascii: "%")
+            if isPercent && isAfterPercent {
+                return replacingOccurrences(of: "%%", with: "\u{1}")
+            }
+            isAfterPercent = isPercent
+        }
+        return self
+    }
+
+    /// Turns the `\u{1}` of `formatStringWithMaskedLiteralPercents` back into the `%` a formatted string shows.
+    var withRenderedLiteralPercents: String {
+        guard utf8.contains(1) else { return self }
+        return replacingOccurrences(of: "\u{1}", with: "%")
+    }
+
     /// Detect whether current string is formated.
 	var isFormated: Bool {
-		return formatTypesRegEx.matches(in: self, options: [], range: NSRange(location: 0, length: self.count)).count > 0
+        let masked = formatStringWithMaskedLiteralPercents
+		return formatTypesRegEx.matches(in: masked, options: [], range: NSRange(location: 0, length: (masked as NSString).length)).count > 0
 	}
 }
 
@@ -85,14 +107,16 @@ extension String {
         // Check is it equal:
         if formatedString == string { return true }
         // If not try to parse localized string as formated:
-        let matches = formatTypesRegEx.matches(in: formatedString, options: [], range: NSRange(location: 0, length: formatedString.count))
+        let masked = formatedString.formatStringWithMaskedLiteralPercents
+        let nsStringValue = masked as NSString
+        // `NSRange` counts UTF-16 units: `count` is shorter for emoji or Devanagari and would cut off specifiers.
+        let matches = formatTypesRegEx.matches(in: masked, options: [], range: NSRange(location: 0, length: nsStringValue.length))
         // If it is not formated string return false.
         guard matches.count > 0 else { return false }
         let ranges = matches.compactMap({ $0.range })
-        let nsStringValue = formatedString as NSString
         let components = nsStringValue.splitBy(ranges: ranges)
         for component in components {
-            if !string.contains(component) {
+            if !string.contains(component.withRenderedLiteralPercents) {
                 return false
             }
         }
@@ -158,23 +182,25 @@ extension String {
     ///   - format: Format string.
     /// - Returns: An array of detected values in a given string with a given format. If passed format doesn't match with string nil will be returned.
     static func findValues(for string: String, with format: String) -> [Any]? {
-        let parts = FormatPart.formatParts(formatString: format)
-        let matches = formatTypesRegEx.matches(in: format, options: [], range: NSRange(location: 0, length: format.count))
+        let masked = format.formatStringWithMaskedLiteralPercents
+        let nsStringValue = masked as NSString
+        let parts = FormatPart.formatParts(formatString: masked)
+        let matches = formatTypesRegEx.matches(in: masked, options: [], range: NSRange(location: 0, length: nsStringValue.length))
         guard matches.count > 0 else { return nil }
         let ranges = matches.compactMap({ $0.range })
-        let nsStringValue = format as NSString
         let components = nsStringValue.splitBy(ranges: ranges)
 
         let nsStringText = string as NSString
 
         var valueRanges = [NSRange]()
-        components.forEach({ valueRanges.append(nsStringText.range(of: $0)) })
+        components.forEach({ valueRanges.append(nsStringText.range(of: $0.withRenderedLiteralPercents)) })
 
         guard valueRanges.count > 0 else { return nil }
 
         let values = nsStringText.splitBy(ranges: valueRanges)
 
-        guard values.count == parts.count else { return nil }
+        // There are no parts for a format reading past the positions Foundation formats.
+        guard !parts.isEmpty, values.count == parts.count else { return nil }
 
         var result = [Any]()
 
@@ -191,9 +217,12 @@ extension String {
             case .double: formatValue = Double(value)
             case .int: formatValue = Int(value)
             case .uInt: formatValue = UInt(value)
-            case .character: formatValue = Character(value)
-            case .cStringPointer: formatValue = value
-            case .voidPointer: formatValue = value
+            case .character:
+                // `Character` is not a `CVarArg`; `%c` reads a character code.
+                let scalars = value.unicodeScalars
+                formatValue = scalars.count == 1 ? scalars.first.map { Int32(bitPattern: $0.value) } : nil
+            // `%s` and `%p` read pointers, which can't be restored from text: a `String` passed for `%s` crashes.
+            case .cStringPointer, .voidPointer: formatValue = nil
             case .topType: formatValue = value
             }
             guard let nonNilFormatValue = formatValue else { return nil }
