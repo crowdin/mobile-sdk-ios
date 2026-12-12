@@ -122,8 +122,8 @@ class Localization {
     /// Find localization string for `key` that `bundle` returns from `table`, where the app ships `bundled`.
     ///
     /// The app's `String(format:)` calls are written for `bundled`, so the downloaded translation is used only if
-    /// it reads the same arguments, or none (CWE-134). Otherwise the string bundled for the SDK's localization is
-    /// used, on the same terms.
+    /// it reads the same arguments, the first of them, or none (CWE-134). Otherwise the string bundled for the SDK's
+    /// localization is used, on the same terms.
     /// - Returns: `nil` if there is neither.
     func localizedString(for key: String, replacing bundled: String, in bundle: Bundle, table: String?) -> String? {
         return translation(for: key, replacing: bundled, in: bundle, table: table)?.value
@@ -144,7 +144,7 @@ class Localization {
     }
 
     /// Format for a realtime update of `key` to `text`: `text` if it reads the same arguments as the string the app
-    /// ships for `key`, or none; otherwise `localizedString(for:)`, or the bundled string.
+    /// ships for `key`, the first of them, or none; otherwise `localizedString(for:)`, or the bundled string.
     func realtimeFormat(_ text: String, for key: String) -> String {
         if Bundle.main.cw_canUse(LocalizedTranslation(value: text, signature: FormatSignature(text)), forKey: key, table: nil) {
             return text
@@ -154,10 +154,17 @@ class Localization {
     }
 
     /// Values `text` was formatted with, read with the string `key` is localized to, for realtime updates to format
-    /// a new text with. `nil` unless that string reads the arguments the app passes: the same as the string it ships.
+    /// a new text with. `nil` unless that string reads all the arguments the app passes: the same as the string it
+    /// ships. A new text may read any of them, so values for only the first ones are not enough, nor are those of a
+    /// plural variant that reads fewer, such as "%d file" next to "%d files in %@". Each value must be of the type its
+    /// argument is read as.
     func realtimeValues(in text: String, for key: String) -> [Any]? {
-        guard let translation = localizedTranslation(for: key), translation.signature?.arguments.isEmpty == false else { return nil }
-        return findValues(for: text, with: translation.value)
+        guard let translation = localizedTranslation(for: key), let signature = translation.signature, signature != .empty else { return nil }
+        let bundled = Bundle.main.cw_bundledString(forKey: key, value: nil, table: nil)
+        guard signature == Bundle.main.cw_formatSignature(of: bundled, forKey: key, table: nil) else { return nil }
+        guard let values = findValues(for: text, with: translation.value) as? [CVarArg],
+              signature.arguments.keys.allSatisfy({ $0 <= values.count }), signature.accepts(values) else { return nil }
+        return values
     }
 
     /// Logs once per key that its translation is not used, so lookups don't flood the log.

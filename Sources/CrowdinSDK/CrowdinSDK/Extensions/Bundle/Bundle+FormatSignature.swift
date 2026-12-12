@@ -32,7 +32,8 @@ extension Bundle {
         return FormatSignature(string)
     }
 
-    /// Whether `translation` reads the arguments the app passes for `key` from `tableName`: those of the string it ships, or none.
+    /// Whether `translation` reads only arguments the app passes for `key` from `tableName`: those of the string it ships,
+    /// the first of them, or none.
     func cw_canUse(_ translation: LocalizedTranslation, forKey key: String, table tableName: String?) -> Bool {
         return translation.canReplace(cw_formatSignature(of: cw_bundledString(forKey: key, value: nil, table: tableName),
                                                          forKey: key, table: tableName))
