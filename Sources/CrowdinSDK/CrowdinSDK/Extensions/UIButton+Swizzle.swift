@@ -104,18 +104,11 @@ extension UIButton {
     func proceed(title: String?, for state: UIControl.State) {
         if let title = title {
             if let key = Localization.current.keyForString(title) {
-                // Try to find values for key (formated strings, plurals)
-                if let string = Localization.current.localizedString(for: key), string.isFormated {
-                    if let values = Localization.current.findValues(for: title, with: string) {
-                        // Store values in localizationValues
-                        if var localizationValues = self.localizationValues {
-                            localizationValues.merge(with: [state.rawValue: values])
-                            self.localizationValues = localizationValues
-                        } else {
-                            self.localizationValues = [state.rawValue: values]
-                        }
-                    }
-                }
+                // Try to find values for key (formated strings, plurals). Realtime updates format their title with
+                // these values, so none are kept from a previous title.
+                var localizationValues = self.localizationValues ?? [:]
+                localizationValues[state.rawValue] = Localization.current.realtimeValues(in: title, for: key)
+                self.localizationValues = localizationValues
                 // Store key in localizationKeys
                 if var localizationKeys = self.localizationKeys {
                     localizationKeys.merge(with: [state.rawValue: key])
