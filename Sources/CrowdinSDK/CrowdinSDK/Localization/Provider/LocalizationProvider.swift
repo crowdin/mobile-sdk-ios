@@ -70,6 +70,11 @@ class LocalizationProvider: NSObject, LocalizationProviderProtocol {
         self.stringsDataSource = AnyLocalizationDataSource(StringsLocalizationDataSource(strings: [:]))
         self.pluralsDataSource = AnyLocalizationDataSource(PluralsLocalizationDataSource(plurals: [:]))
         super.init()
+        // Key detection formats the plurals bundle's string for a key, not `NSLocalizedString`'s: in a UI test runner,
+        // where screenshots are taken, the main bundle has none of the app's strings.
+        self.pluralsDataSource = AnyLocalizationDataSource(PluralsLocalizationDataSource(plurals: [:]) { [weak self] key in
+            self?.pluralFormat(for: key)
+        })
         self.refreshLocalization()
     }
 
@@ -227,6 +232,13 @@ class LocalizationProvider: NSObject, LocalizationProviderProtocol {
             return pluralsBundle.dictionary[key].flatMap { PluralsFormatValidator.signature(of: $0) }
         }
         return cache.signatures[key]
+    }
+
+    /// The plurals bundle's string for `key`, which `String(format:)` formats with the entry's variants.
+    private func pluralFormat(for key: String) -> String? {
+        guard let bundle = pluralsBundle?.bundle else { return nil }
+        let format = bundle.cw_bundledString(forKey: key, value: nil, table: nil)
+        return format == key ? nil : format
     }
 
     func key(for string: String) -> String? {
