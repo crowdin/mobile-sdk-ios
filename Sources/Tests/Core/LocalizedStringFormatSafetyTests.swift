@@ -214,6 +214,13 @@ class LocalizedStringFormatSafetyTests: XCTestCase {
         XCTAssertEqual(scoreKey.cw_localized(with: [5]), "Score: 5")
     }
 
+    func testTranslationMayLeaveTheLastArgumentsUnread() {
+        let key = "%@ has %d items"
+        startSDK(strings: [key: "%@ має елементи"])
+
+        XCTAssertEqual(key.cw_localized(with: ["Groceries", 3]), "Groceries має елементи")
+    }
+
     func testProviderWithoutSignaturesGetsTheSameCheck() {
         // A custom provider implements only `localizedString(for:)`; the protocol reads the signature from the value.
         let bundle = makeBundle(strings: ["greeting": "Hello %@", "unsafe": "Hello %@", "files": "%d files"])
@@ -260,6 +267,15 @@ class LocalizedStringFormatSafetyTests: XCTestCase {
 
         let format = NSLocalizedString("files", bundle: bundle, comment: "")
         XCTAssertEqual(String(format: format, locale: Locale(identifier: "en"), arguments: [5, "Docs"]), "5 файлів у Docs")
+    }
+
+    func testPluralTranslationOfAStringCatalogEntryIsUsed() {
+        // Xcode compiles "%@ has %#@arg2@" in a String Catalog to "%@ has %2$#@arg2@".
+        let bundle = makeBundle(plurals: ["items": pluralEntry(format: "%@ has %2$#@n@", valueType: "lld", ["one": "%2$lld item", "other": "%2$lld items"])])
+        startSDK(plurals: ["items": pluralEntry(format: "%2$#@n@ у %@", valueType: "lld", ["one": "%2$lld елемент", "other": "%2$lld елементів"])])
+
+        let format = NSLocalizedString("items", bundle: bundle, comment: "")
+        XCTAssertEqual(String(format: format, locale: Locale(identifier: "en"), arguments: ["Docs", 5]), "5 елементів у Docs")
     }
 
     func testPluralTranslationReadingPastTheBundledArgumentsFallsBack() {
@@ -388,6 +404,42 @@ class LocalizedStringFormatSafetyTests: XCTestCase {
         XCTAssertEqual(Localization.current?.keyForString("5 Dateien"), "files_count")
     }
 
+    func testPluralKeyDetectionWithAVariantReadingFewerArgumentsThanTheSelectedOne() {
+        startSDK(plurals: ["files": pluralEntry(["one": "%d file", "other": "%d files in %@"])])
+
+        XCTAssertEqual(Localization.current?.keyForString("1 file"), "files")
+        // Matches "%d file", but 5 selects "other", which reads a second argument.
+        XCTAssertNil(Localization.current?.keyForString("5 file"))
+    }
+
+    func testPluralKeyDetectionDoesNotPassANumberForAnObject() {
+        // "5 files" matches a variant, yet the entry's first argument is the `%@` before it.
+        startSDK(plurals: ["files": pluralEntry(format: "%@ has %#@n@", ["one": "%d file", "other": "%d files"])])
+
+        XCTAssertNil(Localization.current?.keyForString("5 files"))
+    }
+
+    func testPluralKeyDetectionFormatsNoValueAsAnotherType() {
+        // The variant reads arguments 2 and 3, but the text gives its values as 1 and 2, so "Docs" would be formatted
+        // as the double. On x86_64 that made `%@` read 4 and crash.
+        let entry = pluralEntry(format: "%2$#@n@ (%1$f)", ["one": "%3$@ has %2$d file", "other": "%3$@ has %2$d files"])
+        startSDK(plurals: ["files": entry])
+
+        XCTAssertNotNil(provider?.pluralsBundle?.dictionary["files"])
+        XCTAssertNil(Localization.current?.keyForString("Docs has 4 files (2.500000)"))
+    }
+
+    func testPluralKeyDetectionPassesNoNullObjectOrCString() {
+        // "3 file" matches "%d file", so the arguments after 3 are filled in. On x86_64 Foundation reads another value
+        // for a NULL `%@` or `%s` in a variant, and crashes.
+        startSDK(plurals: ["object": pluralEntry(format: "%d %td %#@n@", ["one": "%d file", "other": "%d files in %@"]),
+                           "string": pluralEntry(format: "%d %td %#@n@", ["one": "%d file", "other": "%d files in %s"])])
+
+        XCTAssertNotNil(provider?.pluralsBundle?.dictionary["object"])
+        XCTAssertNotNil(provider?.pluralsBundle?.dictionary["string"])
+        XCTAssertNil(Localization.current?.keyForString("3 file"))
+    }
+
     // MARK: - Realtime updates
 
     func testRealtimeValuesAreReadOnlyWithAStringReadingTheAppsArguments() {
@@ -399,6 +451,34 @@ class LocalizedStringFormatSafetyTests: XCTestCase {
         // These read no arguments: a realtime update reading the app's would read past the values.
         XCTAssertNil(localization?.realtimeValues(in: "Hallo!", for: "Hello %@"))
         XCTAssertNil(localization?.realtimeValues(in: "Tschüss %#@x@!", for: "Bye %@"))
+    }
+
+    func testRealtimeValuesAreNotReadWithATranslationLeavingArgumentsUnread() {
+        let key = "%@ has %d items"
+        startSDK(strings: [key: "%@ має елементи"])
+
+        // A realtime update reading both arguments would read past the one value.
+        XCTAssertNil(Localization.current?.realtimeValues(in: "Groceries має елементи", for: key))
+    }
+
+    func testRealtimeValuesOfAPluralCoverEveryArgument() {
+        // `Bundle.main` has no string for this key, so the key is its own bundled string.
+        let key = "%d files in %@"
+        startSDK(plurals: [key: pluralEntry(["one": "%d file", "other": "%d files in %@"])])
+        let localization = Localization.current
+
+        XCTAssertEqual(localization?.realtimeValues(in: "5 files in Docs", for: key)?.count, 2)
+        // "%d file" has no second value, which a new text may read.
+        XCTAssertNil(localization?.realtimeValues(in: "1 file", for: key))
+    }
+
+    func testRealtimeValuesAreOfTheTypesTheirArgumentsAreReadAs() {
+        // `Bundle.main` has no string for this key, so the key is its own bundled string.
+        let key = "%d files in %@"
+        startSDK(plurals: [key: pluralEntry(format: "%#@n@ in %@", ["one": "%d file", "other": "%d files"])])
+
+        // Read with "%#@n@ in %@", the number is "5 files": a string where the plural reads a number.
+        XCTAssertNil(Localization.current?.realtimeValues(in: "5 files in Docs", for: key))
     }
 
     func testLabelKeepsNoRealtimeValuesFromAPreviousText() {

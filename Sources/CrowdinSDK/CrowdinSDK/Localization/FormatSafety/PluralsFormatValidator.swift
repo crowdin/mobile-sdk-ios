@@ -26,6 +26,17 @@ enum PluralsFormatValidator {
     /// thread at about 100 levels.
     private static let maxNesting = 10
 
+    /// Whether Foundation reads an argument wrongly after stepping over a double it doesn't know of as an integer.
+    /// On arm64 every argument takes one 8-byte slot, so it lands right; on x86_64 a double is passed apart from
+    /// integers, so it doesn't. Other architectures aren't checked, so they're treated as x86_64.
+    private static let misreadsArgumentsAboveUnknownDoubles: Bool = {
+        #if arch(arm64)
+        return false
+        #else
+        return true
+        #endif
+    }()
+
     private typealias Definition = (argument: FormatSignature.Argument, variants: [String])
 
     /// Entries of `plurals` that have a signature, without the variables their format keys don't reach. Foundation
@@ -53,7 +64,8 @@ enum PluralsFormatValidator {
     /// Arguments `entry` makes `String(format:)` read. `nil` if the entry is malformed, varies by device (Foundation
     /// then returns a device's variant instead of the format key), a reference names no valid variable (Foundation
     /// then reads no argument for it, or crashes), references form a cycle (endless recursion) or nest too deep,
-    /// the expansion is too long, or two places read one argument as different types.
+    /// the expansion is too long, two places read one argument as different types, or Foundation, except on arm64,
+    /// would step over a double it doesn't know of to read an argument above it.
     static func signature(of entry: Any) -> FormatSignature? {
         return reading(entry)?.signature
     }
@@ -71,6 +83,9 @@ enum PluralsFormatValidator {
         var heights = [String: Int]() // most variables each variable nests, itself included
         var scannedLength = 0 // text read so far
         var scannedStrings = 0 // strings read so far
+        var keySlots = Set<Int>() // arguments the format key reads
+        var referenceSlots = Set<Int>() // arguments references read
+        var conversions = [(highest: Int, known: Set<Int>)]() // each string's highest conversion, and the arguments it reads
 
         func definition(_ name: String) -> Definition? {
             if let definition = definitions[name] { return definition }
@@ -81,12 +96,23 @@ enum PluralsFormatValidator {
 
         /// Adds the arguments `string` and the variables it references read; returns the length it expands to and
         /// the most variables it nests, or `nil` if the entry is unsafe.
-        func expand(_ string: String, firstSequentialSlot: Int) -> (length: Int, height: Int)? {
+        func expand(_ string: String, firstSequentialSlot: Int, isVariant: Bool) -> (length: Int, height: Int)? {
             scannedLength += string.utf16.count
             scannedStrings += 1
             guard scannedLength <= maxExpandedLength, scannedStrings <= maxScannedStrings,
-                  let scan = FormatSignature.scan(string, referencesReadArguments: true, firstSequentialSlot: firstSequentialSlot),
+                  let scan = FormatSignature.scan(string, referencesReadArguments: true, firstSequentialSlot: firstSequentialSlot, isVariant: isVariant),
                   signature.formUnion(scan.signature) else { return nil }
+            // Only the check for doubles after the expansion reads these.
+            if misreadsArgumentsAboveUnknownDoubles {
+                let read = Set(scan.signature.arguments.keys).union(scan.references.map { $0.slot })
+                if !isVariant {
+                    keySlots = read
+                }
+                referenceSlots.formUnion(scan.references.map { $0.slot })
+                if let highest = scan.signature.arguments.keys.max() {
+                    conversions.append((highest, read))
+                }
+            }
             var length = string.utf16.count
             var height = 0
             for reference in scan.references {
@@ -101,7 +127,7 @@ enum PluralsFormatValidator {
                     var deepest = 0
                     for variant in variable.variants {
                         // Unpositioned conversions in a variant start at its reference's argument.
-                        guard let expansion = expand(variant, firstSequentialSlot: reference.slot) else { return nil }
+                        guard let expansion = expand(variant, firstSequentialSlot: reference.slot, isVariant: true) else { return nil }
                         longest = max(longest, expansion.length)
                         deepest = max(deepest, expansion.height)
                     }
@@ -117,7 +143,17 @@ enum PluralsFormatValidator {
             }
             return (length, height)
         }
-        guard expand(format, firstSequentialSlot: 1) != nil else { return nil }
+        guard expand(format, firstSequentialSlot: 1, isVariant: false) != nil else { return nil }
+        // Foundation finds an argument by stepping over the ones below, as integers unless it knows their types: for a
+        // reference, those the format key reads; for a conversion, also those its own string reads. Where a double is
+        // passed apart from integers, as on x86_64, it then reads another argument or past the last above a double it
+        // doesn't know of: "%#@n@" with "%d %.1f a %#@m@", or with "%1$d a %2$#@c@ b %4$d" where c is "%2$d c %3$.1f".
+        if misreadsArgumentsAboveUnknownDoubles {
+            let doubles = signature.arguments.filter { $0.value == .double && !keySlots.contains($0.key) }.keys
+            guard !referenceSlots.contains(where: { slot in doubles.contains { $0 < slot } }),
+                  !conversions.contains(where: { conversion in doubles.contains { $0 < conversion.highest && !conversion.known.contains($0) } })
+            else { return nil }
+        }
         return (signature, Set(definitions.keys))
     }
 

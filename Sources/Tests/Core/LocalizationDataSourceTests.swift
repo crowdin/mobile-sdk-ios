@@ -14,6 +14,49 @@ class LocalizationDataSourceTests: XCTestCase {
     
     // MARK: - StringsLocalizationDataSource Tests
     
+    func testKeyDetectionSurvivesCharacterAndCStringConversions() {
+        let source = StringsLocalizationDataSource(strings: ["code": "Code: %c.", "name": "Name: %s."])
+        XCTAssertEqual(source.findKey(for: "Code: A."), "code")
+        XCTAssertNil(source.findKey(for: "Code: AB."))
+        XCTAssertNil(source.findKey(for: "Name: Bob."))
+    }
+
+    func testPluralKeyDetectionSurvivesCharacterAndCStringConversions() {
+        let plurals: [AnyHashable: Any] = [
+            "code": ["v": ["other": "Code: %c."]],
+            "name": ["v": ["other": "Name: %s."]]
+        ]
+        let source = PluralsLocalizationDataSource(plurals: plurals, localizedFormat: { $0 == "code" ? "Code: %c." : "Name: %s." })
+        XCTAssertNil(source.findKey(for: "Code: AB."))
+        XCTAssertNil(source.findKey(for: "Name: Bob."))
+    }
+
+    func testKeyDetectionReadsSpecifiersAfterNonASCIIText() {
+        let source = StringsLocalizationDataSource(strings: ["hindi": "नमस्ते %@", "party": "🎉🎉🎉 Hello %@"])
+        XCTAssertEqual(source.findKey(for: "नमस्ते Bob"), "hindi")
+        XCTAssertEqual(source.findKey(for: "🎉🎉🎉 Hello Bob"), "party")
+    }
+
+    func testKeyDetectionSupportsLiteralPercents() {
+        let source = StringsLocalizationDataSource(strings: ["progress": "Progress: %d%%", "done": "100%% done: %@", "off": "Off: %%%d"])
+        XCTAssertEqual(source.findKey(for: "Progress: 50%"), "progress")
+        XCTAssertEqual(source.findKey(for: "100% done: Alice"), "done")
+        XCTAssertEqual(source.findKey(for: "Off: %5"), "off")
+    }
+
+    func testKeyDetectionSupportsLongDoubleLength() {
+        // No fraction digits: the decimal separator depends on the locale.
+        let source = StringsLocalizationDataSource(strings: ["total": "Total: %.0lf"])
+        XCTAssertEqual(source.findKey(for: "Total: 3"), "total")
+    }
+
+    /// `String(format:)` reads "% s" and "% @" as specifiers, which value detection takes for plain text.
+    func testKeyDetectionSkipsTranslationsWhoseValuesDoNotFitTheirArguments() {
+        let source = StringsLocalizationDataSource(strings: ["sale": "-50 % sur %@", "raw": "% @%d"])
+        XCTAssertNil(source.findKey(for: "-50 % sur Bob"))
+        XCTAssertNil(source.findKey(for: "% @5"))
+    }
+
     func testStringsDataSourceConcurrentReads() {
         let testStrings = [
             "key1": "value1",
