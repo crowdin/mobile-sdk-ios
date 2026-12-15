@@ -13,6 +13,9 @@ class FormatSignatureTests: XCTestCase {
         return FormatSignature(format)?.arguments
     }
 
+    /// What `long`, `size_t` and `ptrdiff_t` are read as: 64-bit, or 32-bit on watchOS's arm64_32.
+    private let long: FormatSignature.Argument = MemoryLayout<Int>.size == 8 ? .int64 : .int32
+
     func testReadsArgumentsByPosition() {
         XCTAssertEqual(arguments("Hello %@, you have %d messages"), [1: .object, 2: .int32])
         XCTAssertEqual(arguments("%2$@ has %1$d messages"), [1: .int32, 2: .object])
@@ -53,14 +56,31 @@ class FormatSignatureTests: XCTestCase {
         let sameType = [("%d", "%i"), ("%d", "%x"), ("%d", "%hhd"), ("%d", "%c"), ("%d", "%C"),
                         ("%ld", "%lu"), ("%lld", "%qd"), ("%f", "%lf"), ("%f", "%G"), ("%D", "%U"),
                         // Two integer sizes: 32-bit and 64-bit.
-                        ("%ld", "%lld"), ("%ld", "%zd"), ("%ld", "%td"), ("%ld", "%jd"), ("%ld", "%D")]
+                        ("%ld", "%zd"), ("%ld", "%td"), ("%ld", "%D"), ("%lld", "%jd")]
         for (format, other) in sameType {
             XCTAssertEqual(FormatSignature(format), FormatSignature(other), "\(format) vs \(other)")
         }
+        // `long` is as wide as a pointer, so `%ld` reads what `%lld` reads only on a 64-bit platform.
+        XCTAssertEqual(FormatSignature("%ld"), FormatSignature(MemoryLayout<Int>.size == 8 ? "%lld" : "%d"))
+    }
+
+    func testLongSizedIntegersAreAsWideAsAPointer() {
+        // On watchOS's arm64_32, `long`, `size_t` and `ptrdiff_t` are 32-bit: a translation reading `%lld` there,
+        // where the app's string reads `%ld`, would read 64 bits of a 32-bit argument.
+        for format in ["%ld", "%lu", "%lx", "%zd", "%zu", "%td", "%D", "%O", "%U"] {
+            XCTAssertEqual(arguments(format), [1: long], format)
+        }
+        for format in ["%lld", "%llu", "%qd", "%qu", "%jd", "%ju"] {
+            XCTAssertEqual(arguments(format), [1: .int64], format)
+        }
+        XCTAssertEqual(FormatSignature.Argument(valueType: "ld"), long)
+        XCTAssertEqual(FormatSignature.Argument(valueType: "zu"), long)
+        XCTAssertEqual(FormatSignature.Argument(valueType: "lld"), .int64)
+        XCTAssertEqual(MemoryLayout<CLong>.size, MemoryLayout<Int>.size)
     }
 
     func testConversionsReadingDifferentTypesDiffer() {
-        let formats = ["%@", "%d", "%ld", "%f", "%s", "%p"]
+        let formats = ["%@", "%d", "%lld", "%f", "%s", "%p"]
         for (index, format) in formats.enumerated() {
             for other in formats[(index + 1)...] {
                 XCTAssertNotEqual(FormatSignature(format), FormatSignature(other), "\(format) vs \(other)")
@@ -94,7 +114,7 @@ class FormatSignatureTests: XCTestCase {
 
     func testReadsUppercaseConversionsFoundationSupports() {
         XCTAssertEqual(arguments("%X %E %G %A %F"), [1: .int32, 2: .double, 3: .double, 4: .double, 5: .double])
-        XCTAssertEqual(arguments("%D %O %U %C"), [1: .int64, 2: .int64, 3: .int64, 4: .int32])
+        XCTAssertEqual(arguments("%D %O %U %C"), [1: long, 2: long, 3: long, 4: .int32])
     }
 
     func testOnlyAllowListedConversionLettersHaveASignature() {
@@ -177,12 +197,12 @@ class FormatSignatureTests: XCTestCase {
         XCTAssertEqual(FormatSignature.scan("%1$@ has %2$#@n@", referencesReadArguments: true)?.references.map { $0.slot }, [2])
         // A variant's unpositioned conversions start at its reference's argument.
         XCTAssertEqual(FormatSignature.scan("%d %ld", referencesReadArguments: true, firstSequentialSlot: 2)?.signature.arguments,
-                       [2: .int32, 3: .int64])
+                       [2: .int32, 3: long])
     }
 
     func testPluralValueTypes() {
         XCTAssertEqual(FormatSignature.Argument(valueType: "d"), .int32)
-        XCTAssertEqual(FormatSignature.Argument(valueType: "lu"), .int64)
+        XCTAssertEqual(FormatSignature.Argument(valueType: "lu"), long)
         XCTAssertEqual(FormatSignature.Argument(valueType: "lld"), .int64)
         XCTAssertEqual(FormatSignature.Argument(valueType: "f"), .double)
         for valueType in ["@", "s", "p", "c", "Lf", "hf", "5d", "d ", "", "%d", "d\n"] {

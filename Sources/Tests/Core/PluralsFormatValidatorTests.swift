@@ -139,8 +139,8 @@ class PluralsFormatValidatorTests: XCTestCase {
     }
 
     func testCoversEveryReferenceOfAVariable() {
-        // The variable is formatted at arguments 1 and 2, so `%d %ld` at argument 2 reads argument 3 as a long.
-        XCTAssertNil(arguments(entry(format: "%#@n@ %#@n@ in ", variants: ["other": "%d %ld"])))
+        // The variable is formatted at arguments 1 and 2, so `%d %lld` at argument 2 reads argument 3 as a long long.
+        XCTAssertNil(arguments(entry(format: "%#@n@ %#@n@ in ", variants: ["other": "%d %lld"])))
         XCTAssertEqual(arguments(entry(format: "%#@n@ %#@n@ in ", variants: ["other": "%d"])), [1: .int32, 2: .int32])
     }
 

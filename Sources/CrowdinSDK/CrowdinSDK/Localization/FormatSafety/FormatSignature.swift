@@ -15,9 +15,10 @@ struct FormatSignature: Equatable {
     enum Argument: Equatable {
         /// `%@`
         case object
-        /// 32-bit integer: `%d %i %o %u %x %X %c %C`, also with `hh` or `h`
+        /// 32-bit integer: `%d %i %o %u %x %X %c %C`, also with `hh` or `h`; where `long` is 32-bit, as on
+        /// watchOS's arm64_32, also `%ld %zd %td %D %O %U` and the like
         case int32
-        /// 64-bit integer: `%ld %lld %qd %zd %td %jd %D %O %U` and the like
+        /// 64-bit integer: `%lld %qd %jd` and the like; where `long` is 64-bit, also `%ld %zd %td %D %O %U`
         case int64
         /// `%a %e %f %g`, in upper case too, also with `l`
         case double
@@ -28,6 +29,11 @@ struct FormatSignature: Equatable {
 
         var isInteger: Bool {
             return self == .int32 || self == .int64
+        }
+
+        /// The integer as wide as `size` bytes.
+        static func integer(ofSize size: Int) -> Argument {
+            return size == MemoryLayout<Int64>.size ? .int64 : .int32
         }
     }
 
@@ -172,12 +178,16 @@ extension FormatSignature.Argument {
         case "d", "i", "o", "u", "x", "X":
             switch length {
             case nil, "hh", "h": self = .int32
-            case "l", "ll", "q", "z", "t", "j": self = .int64
+            // `long`, `size_t` and `ptrdiff_t` are as wide as a pointer: 32-bit on watchOS's arm64_32.
+            case "l": self = .integer(ofSize: MemoryLayout<CLong>.size)
+            case "z", "t": self = .integer(ofSize: MemoryLayout<Int>.size)
+            case "ll", "q", "j": self = .int64
             default: return nil
             }
         case "D", "O", "U":
             guard length == nil else { return nil }
-            self = .int64
+            // `long`
+            self = .integer(ofSize: MemoryLayout<CLong>.size)
         case "c", "C":
             guard length == nil else { return nil }
             self = .int32
