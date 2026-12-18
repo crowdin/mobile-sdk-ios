@@ -108,6 +108,11 @@ final class LocalLocalizationExtractor {
 
     // Localization methods
     func localizedString(for key: String) -> String? {
+        return translation(for: key)?.value
+    }
+
+    /// `localizedString(for:)` with the arguments it reads.
+    func translation(for key: String) -> LocalizedTranslation? {
         // Check plurals first - if a key has plurals defined, those take precedence over simple strings
         // This fixes the issue where keys exist in both .strings and .stringsdict files
         var string: String?
@@ -126,10 +131,14 @@ final class LocalLocalizationExtractor {
             }
         }
         
-        // If no plural exists, fall back to simple strings
-        if string == nil {
-            string = self.localizationDict[key]
+        if let string = string {
+            // Foundation formats the entry's variants with the arguments too.
+            let signature = localizationPluralsDict[key].flatMap { PluralsFormatValidator.bundledSignature(of: $0) }
+            return LocalizedTranslation(value: string, signature: signature)
         }
-        return string
+
+        // If no plural exists, fall back to simple strings
+        guard let string = self.localizationDict[key] else { return nil }
+        return LocalizedTranslation(value: string, signature: FormatSignature(string))
     }
 }

@@ -14,6 +14,21 @@ class LocalizationDataSourceTests: XCTestCase {
     
     // MARK: - StringsLocalizationDataSource Tests
     
+    func testKeyDetectionPassesNoStringForACString() {
+        // A `String` passed for `%s` would be read as a pointer to characters.
+        let source = StringsLocalizationDataSource(strings: ["name": "Name: %s."])
+        XCTAssertNil(source.findKey(for: "Name: Bob."))
+        let plurals = PluralsLocalizationDataSource(plurals: ["name": ["v": ["other": "Name: %s."]]], localizedFormat: { _ in "Name: %s." })
+        XCTAssertNil(plurals.findKey(for: "Name: Bob."))
+    }
+
+    /// `String(format:)` reads "% s" and "% @" as specifiers, which value detection takes for plain text.
+    func testKeyDetectionSkipsTranslationsWhoseValuesDoNotFitTheirArguments() {
+        let source = StringsLocalizationDataSource(strings: ["sale": "-50 % sur %@", "raw": "% @%d"])
+        XCTAssertNil(source.findKey(for: "-50 % sur Bob"))
+        XCTAssertNil(source.findKey(for: "% @5"))
+    }
+
     func testStringsDataSourceConcurrentReads() {
         let testStrings = [
             "key1": "value1",
