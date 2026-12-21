@@ -32,7 +32,7 @@ Or add it to your Package.swift:
 
 ```swift
 dependencies: [
-    .package(url: "https://github.com/crowdin/mobile-sdk-ios.git", .upToNextMajor(from: "1.16.1"))
+    .package(url: "https://github.com/crowdin/mobile-sdk-ios.git", .upToNextMajor(from: "1.17.1"))
 ],
 targets: [
     .target(

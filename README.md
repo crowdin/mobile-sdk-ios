@@ -43,7 +43,7 @@ Add the package with Swift Package Manager. In Xcode, select File > Add Package 
 
 ```swift
 dependencies: [
-    .package(url: "https://github.com/crowdin/mobile-sdk-ios.git", from: "1.16.1")
+    .package(url: "https://github.com/crowdin/mobile-sdk-ios.git", from: "1.17.1")
 ]
 ```
 
