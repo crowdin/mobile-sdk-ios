@@ -19,7 +19,7 @@ Alternatively, you can add it directly to your Package.swift:
 
 ```swift title="Package.swift"
 dependencies: [
-    .package(url: "https://github.com/crowdin/mobile-sdk-ios.git", from: "1.16.1")
+    .package(url: "https://github.com/crowdin/mobile-sdk-ios.git", from: "1.17.1")
 ],
 targets: [
     .target(
@@ -35,7 +35,7 @@ targets: [
 For better version control, you can specify an exact version or version range:
 
 ```swift
-.package(url: "https://github.com/crowdin/mobile-sdk-ios.git", .upToNextMajor(from: "1.16.1"))
+.package(url: "https://github.com/crowdin/mobile-sdk-ios.git", .upToNextMajor(from: "1.17.1"))
 ```
 :::
 

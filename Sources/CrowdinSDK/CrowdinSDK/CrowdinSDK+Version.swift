@@ -8,5 +8,5 @@
 import Foundation
 
 extension CrowdinSDK {
-    public static let currentVersion = "1.17.0"
+    public static let currentVersion = "1.17.1"
 }
