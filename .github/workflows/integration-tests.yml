@@ -13,6 +13,9 @@ jobs:
   integration-tests:
     name: Integration Tests
     runs-on: macos-15
+    permissions:
+      contents: read
+      id-token: write # Codecov upload authenticates with the job's OIDC token
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
@@ -73,4 +76,6 @@ jobs:
           -enableCodeCoverage YES | xcbeautify && exit ${PIPESTATUS[0]}
 
       - name: Upload coverage to Codecov
-        run: cd Tests && bash <(curl -s https://codecov.io/bash) -t ${{ secrets.CODECOV_TOKEN }}
+        uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
+        with:
+          use_oidc: true
